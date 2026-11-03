@@ -50,6 +50,12 @@ matched to a YouTube result.
 
 Default TTS language is Vietnamese (`TTS_LANG=vi`). Override with `TTS_LANG=en` if needed.
 
+When `TTS_NORMALIZER_URL` is set, Vietnamese speech is standardized first by the
+[TFVN-TTS-standardlization](https://github.com/femboyvn/TFVN-TTS-standardlization)
+service (`POST /normalize`). Teencode such as `c oi, e nho c qua` is spoken as
+standard Vietnamese. Other `TTS_LANG` values skip that step. If the service
+fails, the bot speaks the original text.
+
 ## Commands
 
 The default prefix is `!tfd `, including the trailing space.
@@ -256,6 +262,8 @@ normal rebuilds; `docker compose down -v` deletes named volumes and their data.
 
 While a session is active, the bot stays in the VC even after the music queue goes idle.
 Chat TTS requires `TTS_ENABLED=true` (default) and network access for gTTS.
+Vietnamese lines also call the teencode normalizer when `TTS_NORMALIZER_URL`
+is set.
 
 If music is playing when someone types in VC chat, the bot **ducks** the track (lowers
 music volume), speaks the message over it, then restores full music volume. Tune with
@@ -275,6 +283,7 @@ src/
   session.py      # join-session: monitor VC text chat via TTS
   ducking.py      # mix TTS over music with volume ducking
   tts.py          # text-to-speech for voice announcements
+  tts_normalize.py # teencode standardization client (POST /normalize)
   voice.py        # voice connection and retry policy
   cogs/music.py   # user-facing commands (Vietnamese replies)
   soundboard.py    # per-guild clip store, MyInstants/YouTube ingest
@@ -306,7 +315,15 @@ docker compose logs -f bot
 ```
 
 Stop it with `docker compose down`. Set `BOT_IMAGE` to override the default local image
-name. The container includes FFmpeg, runs as an unprivileged user, and uses a read-only
+name. Compose also starts `ghcr.io/femboyvn/tfvn-tts-standardlization:latest` as
+`tts-normalizer` and sets `TTS_NORMALIZER_URL=http://tts-normalizer:8080`.
+The normalizer defaults to the public model `tfvn/TTS-standardlization`.
+Override it with `TEENCODE_HF_REPO`. That container downloads the ONNX model
+into the `teencode-models`
+volume and does not publish its port. The package is private until its GitHub
+visibility is changed; `docker login ghcr.io` is required while it stays
+private. Set `HF_TOKEN` when the Hugging Face model repo is private.
+The bot container includes FFmpeg, runs as an unprivileged user, and uses a read-only
 root filesystem with temporary runtime storage under `/tmp`. Soundboard clips live on
 the `soundboard-data` volume at `/data/soundboard` (`SOUNDBOARD_DATA_DIR`). Local runs
 default to `data/soundboard/` in the working directory. Set the `R2_*` variables to

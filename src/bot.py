@@ -18,6 +18,7 @@ from .playlists import PlaylistBackups, PlaylistStore
 from .spotify import SpotifyService
 from .session import SessionManager
 from .tts import TextToSpeech, normalize_tts_language
+from .tts_normalize import TeencodeNormalizer
 
 log = logging.getLogger(__name__)
 
@@ -40,7 +41,16 @@ class VoiceBot(commands.Bot):
                 client_secret=settings.spotify_client_secret,
             )
         )
-        self.tts = TextToSpeech(lang=normalize_tts_language(settings.tts_lang))
+        normalizer = None
+        if settings.tts_normalizer_url:
+            normalizer = TeencodeNormalizer(
+                settings.tts_normalizer_url,
+                timeout=settings.tts_normalizer_timeout,
+            )
+        self.tts = TextToSpeech(
+            lang=normalize_tts_language(settings.tts_lang),
+            normalizer=normalizer,
+        )
         self.sessions = SessionManager(
             self,
             self.tts,

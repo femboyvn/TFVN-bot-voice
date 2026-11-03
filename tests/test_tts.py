@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -14,6 +15,7 @@ from src.tts import (
     normalize_tts_language,
     now_playing_speech,
 )
+from src.tts_normalize import TeencodeNormalizer
 
 
 class _FakeAudioSource(discord.AudioSource):
@@ -111,10 +113,144 @@ class TextToSpeechTests(unittest.TestCase):
         self.assertEqual(self.tts.lang, "en")
         self.assertEqual(clone.lang, "vi")
         self.assertIs(clone._synthesizer, self.tts._synthesizer)
+        self.assertIsNone(clone._normalizer)
 
         path = clone.synthesize("xin chào")
         try:
             self.assertIn("xin chào".encode("utf-8"), path.read_bytes())
+        finally:
+            path.unlink(missing_ok=True)
+
+
+class TextStandardizationTests(unittest.TestCase):
+    def test_teencode_client_is_called_during_vietnamese_synthesis(self) -> None:
+        seen: list[str] = []
+
+        def synthesizer(text: str, dest: Path) -> None:
+            seen.append(text)
+            dest.write_bytes(b"ok")
+
+        def transport(
+            _url: str,
+            body: bytes,
+            _timeout: float,
+        ) -> tuple[int, bytes]:
+            self.assertEqual(
+                json.loads(body.decode("utf-8")),
+                {"text": "c oi"},
+            )
+            return 200, json.dumps({"output": "chị ơi"}).encode()
+
+        tts = TextToSpeech(
+            lang="vi",
+            synthesizer=synthesizer,
+            normalizer=TeencodeNormalizer(
+                "http://tts-normalizer:8080",
+                transport=transport,
+            ),
+        )
+        path = tts.synthesize("c oi")
+        try:
+            self.assertEqual(seen, ["chị ơi"])
+        finally:
+            path.unlink(missing_ok=True)
+
+    def test_vietnamese_synthesis_speaks_standardized_text(self) -> None:
+        seen: list[str] = []
+
+        def synthesizer(text: str, dest: Path) -> None:
+            seen.append(text)
+            dest.write_bytes(b"ok")
+
+        def normalizer(text: str) -> str:
+            self.assertEqual(text, "c oi, e nho c qua")
+            return "chị ơi, em nhớ chị quá"
+
+        tts = TextToSpeech(
+            lang="vi",
+            synthesizer=synthesizer,
+            normalizer=normalizer,
+        )
+        path = tts.synthesize("  c oi, e nho c qua  ")
+        try:
+            self.assertEqual(seen, ["chị ơi, em nhớ chị quá"])
+        finally:
+            path.unlink(missing_ok=True)
+
+    def test_normalizer_failure_speaks_the_original_text(self) -> None:
+        seen: list[str] = []
+
+        def synthesizer(text: str, dest: Path) -> None:
+            seen.append(text)
+            dest.write_bytes(b"ok")
+
+        def normalizer(_text: str) -> str:
+            raise RuntimeError("normalizer down")
+
+        tts = TextToSpeech(
+            lang="vi",
+            synthesizer=synthesizer,
+            normalizer=normalizer,
+        )
+        path = tts.synthesize("c oi")
+        try:
+            self.assertEqual(seen, ["c oi"])
+        finally:
+            path.unlink(missing_ok=True)
+
+    def test_empty_standardization_speaks_the_original_text(self) -> None:
+        seen: list[str] = []
+
+        def synthesizer(text: str, dest: Path) -> None:
+            seen.append(text)
+            dest.write_bytes(b"ok")
+
+        tts = TextToSpeech(
+            lang="vi",
+            synthesizer=synthesizer,
+            normalizer=lambda _text: "   ",
+        )
+        path = tts.synthesize("c oi")
+        try:
+            self.assertEqual(seen, ["c oi"])
+        finally:
+            path.unlink(missing_ok=True)
+
+    def test_non_vietnamese_skips_standardization(self) -> None:
+        seen: list[str] = []
+
+        def synthesizer(text: str, dest: Path) -> None:
+            seen.append(text)
+            dest.write_bytes(b"ok")
+
+        def normalizer(_text: str) -> str:
+            raise AssertionError("normalizer should not run")
+
+        tts = TextToSpeech(
+            lang="en",
+            synthesizer=synthesizer,
+            normalizer=normalizer,
+        )
+        path = tts.synthesize("c oi")
+        try:
+            self.assertEqual(seen, ["c oi"])
+        finally:
+            path.unlink(missing_ok=True)
+
+    def test_with_language_keeps_the_normalizer(self) -> None:
+        def normalizer(text: str) -> str:
+            return f"std:{text}"
+
+        original = TextToSpeech(
+            lang="en",
+            synthesizer=_write_fake_mp3,
+            normalizer=normalizer,
+        )
+        clone = original.with_language("vi")
+        self.assertIs(clone._normalizer, normalizer)
+        path = clone.synthesize("c oi")
+        try:
+            self.assertIn(b"std:c oi", path.read_bytes())
         finally:
             path.unlink(missing_ok=True)
 

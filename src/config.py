@@ -10,6 +10,12 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 from .tts import normalize_tts_language
+from .tts_normalize import (
+    DEFAULT_NORMALIZER_TIMEOUT,
+    MAX_NORMALIZER_TIMEOUT,
+    MIN_NORMALIZER_TIMEOUT,
+    normalize_tts_normalizer_url,
+)
 
 DEFAULT_SOUNDBOARD_DATA_DIR = "data/soundboard"
 DEFAULT_SOUNDBOARD_MAX_SECONDS = 12
@@ -88,6 +94,9 @@ class Settings:
     player_idle_timeout: float = 300.0
     tts_enabled: bool = True
     tts_lang: str = "vi"
+    # Optional TFVN-TTS-standardlization base URL. Empty skips standardization.
+    tts_normalizer_url: str = ""
+    tts_normalizer_timeout: float = DEFAULT_NORMALIZER_TIMEOUT
     # Music gain (0–1) while session/chat TTS is mixed over a playing track.
     music_duck_level: float = 0.2
     # Optional Spotify Web API credentials. Track URLs still work via oEmbed
@@ -139,6 +148,17 @@ class Settings:
                 "TTS_LANG must be a supported gTTS language code"
             ) from exc
 
+        raw_normalizer_url = environment.get("TTS_NORMALIZER_URL", "")
+        try:
+            tts_normalizer_url = normalize_tts_normalizer_url(raw_normalizer_url)
+        except ValueError as exc:
+            raise ConfigurationError(str(exc)) from exc
+        tts_normalizer_timeout = _read_float(
+            environment,
+            "TTS_NORMALIZER_TIMEOUT",
+            DEFAULT_NORMALIZER_TIMEOUT,
+        )
+
         spotify_client_id = environment.get("SPOTIFY_CLIENT_ID", "").strip()
         spotify_client_secret = environment.get("SPOTIFY_CLIENT_SECRET", "").strip()
         if bool(spotify_client_id) != bool(spotify_client_secret):
@@ -187,6 +207,8 @@ class Settings:
             player_idle_timeout=_read_float(environment, "PLAYER_IDLE_TIMEOUT", 300.0),
             tts_enabled=_read_bool(environment, "TTS_ENABLED", True),
             tts_lang=tts_lang,
+            tts_normalizer_url=tts_normalizer_url,
+            tts_normalizer_timeout=tts_normalizer_timeout,
             music_duck_level=_read_float(environment, "MUSIC_DUCK_LEVEL", 0.2),
             spotify_client_id=spotify_client_id,
             spotify_client_secret=spotify_client_secret,
@@ -272,6 +294,24 @@ class Settings:
             raise ConfigurationError("PLAYER_IDLE_TIMEOUT must be positive")
         if not self.tts_lang:
             raise ConfigurationError("TTS_LANG cannot be empty")
+        try:
+            if normalize_tts_normalizer_url(self.tts_normalizer_url) != (
+                self.tts_normalizer_url
+            ):
+                raise ValueError("not canonical")
+        except ValueError as exc:
+            raise ConfigurationError(
+                "TTS_NORMALIZER_URL must be an http or https base URL"
+            ) from exc
+        if not (
+            MIN_NORMALIZER_TIMEOUT
+            <= self.tts_normalizer_timeout
+            <= MAX_NORMALIZER_TIMEOUT
+        ):
+            raise ConfigurationError(
+                "TTS_NORMALIZER_TIMEOUT must be between "
+                f"{MIN_NORMALIZER_TIMEOUT} and {MAX_NORMALIZER_TIMEOUT}"
+            )
         try:
             normalize_tts_language(self.tts_lang)
         except ValueError as exc:

@@ -42,6 +42,7 @@ class BotConstructionTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsInstance(bot.help_command, InteractiveHelpCommand)
             self.assertEqual(command_names, set(COMMAND_HELP))
             self.assertTrue(hasattr(bot, "sessions"))
+            self.assertIsNone(bot.tts._normalizer)
             self.assertIs(bot.get_cog("Music").playlists, bot.playlists)
             self.assertIsNone(bot.playlist_backups)
             hybrid_names = {
@@ -52,7 +53,26 @@ class BotConstructionTests(unittest.IsolatedAsyncioTestCase):
                 hybrid_names,
                 {"music", "soundboard", "playlist", "record"},
             )
+        finally:
+            await bot.close()
 
+    async def test_wires_teencode_normalizer_when_configured(self) -> None:
+        settings = Settings.from_env(
+            {
+                "DISCORD_TOKEN": "test-token",
+                "TTS_NORMALIZER_URL": "http://tts-normalizer:8080",
+                "TTS_NORMALIZER_TIMEOUT": "4",
+            }
+        )
+        bot = create_bot(settings)
+        try:
+            normalizer = bot.tts._normalizer
+            self.assertIsNotNone(normalizer)
+            assert normalizer is not None
+            self.assertEqual(normalizer.base_url, "http://tts-normalizer:8080")
+            self.assertEqual(normalizer.timeout, 4)
+            clone = bot.tts.with_language("vi")
+            self.assertIs(clone._normalizer, normalizer)
         finally:
             await bot.close()
 

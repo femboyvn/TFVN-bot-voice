@@ -17,6 +17,8 @@ from pathlib import Path
 
 import discord
 
+from .tts_normalize import TTSNormalizeError
+
 log = logging.getLogger(__name__)
 
 # Local temp files need no reconnect flags (unlike remote media streams).
@@ -36,6 +38,7 @@ def tts_playback_timeout(text: str) -> float:
     return max(TTS_PLAYBACK_TIMEOUT, min(TTS_PLAYBACK_TIMEOUT_MAX, scaled))
 
 Synthesizer = Callable[[str, Path], None]
+TextNormalizer = Callable[[str], str]
 
 
 class TTSError(RuntimeError):
@@ -90,9 +93,11 @@ class TextToSpeech:
         *,
         lang: str = "en",
         synthesizer: Synthesizer | None = None,
+        normalizer: TextNormalizer | None = None,
     ) -> None:
         self.lang = lang
         self._synthesizer = synthesizer
+        self._normalizer = normalizer
 
     def with_language(self, lang: str) -> TextToSpeech:
         """Create an isolated service using *lang* and the same backend.
@@ -101,24 +106,31 @@ class TextToSpeech:
         bot-wide default. An in-flight synthesis can therefore finish with its
         captured language while later speech switches safely.
         """
-        return TextToSpeech(lang=lang, synthesizer=self._synthesizer)
+        return TextToSpeech(
+            lang=lang,
+            synthesizer=self._synthesizer,
+            normalizer=self._normalizer,
+        )
 
     def synthesize(self, text: str) -> Path:
         """Turn non-empty *text* into a temporary audio file.
 
-        Returns a path the caller owns and must delete when finished.
+        Vietnamese lines are standardized before synthesis when a normalizer
+        is configured. A failed or empty standardization speaks *text* as
+        given. Returns a path the caller owns and must delete when finished.
         Raises :class:`TTSError` on empty input or failed generation.
         """
         cleaned = text.strip()
         if not cleaned:
             raise TTSError("TTS text must be non-empty")
+        spoken = self._standardize(cleaned)
 
         fd, raw_path = tempfile.mkstemp(prefix="tfd-tts-", suffix=".mp3")
         os.close(fd)
         dest = Path(raw_path)
         try:
             synthesizer = self._synthesizer or self._default_synthesize
-            synthesizer(cleaned, dest)
+            synthesizer(spoken, dest)
             if not dest.is_file() or dest.stat().st_size == 0:
                 raise TTSError("TTS produced empty audio")
         except TTSError:
@@ -147,6 +159,31 @@ class TextToSpeech:
         except Exception:
             path.unlink(missing_ok=True)
             raise
+
+    def _standardize(self, text: str) -> str:
+        """Return speech text, using the teencode service for Vietnamese."""
+        normalizer = self._normalizer
+        if normalizer is None or not self.lang.casefold().startswith("vi"):
+            return text
+        try:
+            standardized = normalizer(text)
+        except TTSNormalizeError as exc:
+            log.warning(
+                "TTS text standardization failed; speaking the original text: %s",
+                exc,
+            )
+            return text
+        except Exception:
+            log.exception(
+                "TTS text standardization failed; speaking the original text"
+            )
+            return text
+        if not isinstance(standardized, str) or not standardized.strip():
+            log.warning(
+                "TTS text standardization returned no text; speaking the original"
+            )
+            return text
+        return standardized.strip()
 
     def _default_synthesize(self, text: str, dest: Path) -> None:
         _gtts_synthesize(text, dest, lang=self.lang)

@@ -1,4 +1,22 @@
 services:
+  tts-normalizer:
+    image: ${TTS_NORMALIZER_IMAGE:-ghcr.io/femboyvn/tfvn-tts-standardlization:latest}
+    container_name: tfvn-tts-normalizer
+    restart: unless-stopped
+    init: true
+    environment:
+      HF_REPO: ${TEENCODE_HF_REPO:-tfvn/TTS-standardlization}
+      HF_REVISION: ${TEENCODE_HF_REVISION:-main}
+      HF_TOKEN: ${HF_TOKEN:-}
+    volumes:
+      - teencode-models:/models
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 18
+      start_period: 180s
+
   bot:
     image: ghcr.io/femboyvn/tfvn-bot-voice:latest
     container_name: tfvn-bot-voice
@@ -9,6 +27,9 @@ services:
     read_only: true
     tmpfs:
       - /tmp:size=256m,mode=1777
+    depends_on:
+      tts-normalizer:
+        condition: service_healthy
     volumes:
       - soundboard-data:/data/soundboard
       - playlist-data:/data/playlists
@@ -17,6 +38,7 @@ services:
       SOUNDBOARD_DATA_DIR: /data/soundboard
       PLAYLIST_DB_PATH: /data/playlists/playlists.db
       RECORDING_DATA_DIR: /data/recordings
+      TTS_NORMALIZER_URL: http://tts-normalizer:8080
     security_opt:
       - no-new-privileges:true
     stop_grace_period: 20s
@@ -25,3 +47,4 @@ volumes:
   soundboard-data:
   playlist-data:
   recording-data:
+  teencode-models:
