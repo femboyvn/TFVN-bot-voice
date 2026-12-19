@@ -277,6 +277,22 @@ class MediaPreparationTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(MediaExtractionError, "Không tìm thấy"):
                 await self.media.prepare("không tồn tại")
 
+    async def test_playback_uses_yt_dlp_default_youtube_clients(self) -> None:
+        url = "https://www.youtube.com/watch?v=abcdefghijk"
+        with (
+            patch("src.media.socket.getaddrinfo", return_value=[]),
+            patch("src.media.yt_dlp.YoutubeDL") as youtube_dl,
+        ):
+            extractor = youtube_dl.return_value.__enter__.return_value
+            extractor.extract_info.return_value = {"url": "https://example.org/audio"}
+            track = await self.media.resolve(url)
+
+        options = youtube_dl.call_args.args[0]
+        youtube = options.get("extractor_args", {}).get("youtube", {})
+        self.assertNotIn("player_client", youtube)
+        extractor.extract_info.assert_called_once_with(url, download=False)
+        self.assertEqual(track.stream_url, "https://example.org/audio")
+
     async def test_queued_item_is_resolved_lazily_with_a_fresh_stream(self) -> None:
         webpage_url = "https://www.youtube.com/watch?v=lazy"
         metadata = {

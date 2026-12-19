@@ -16,6 +16,8 @@ RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g' \
 
 WORKDIR /app
 
+COPY --from=denoland/deno:bin-2.9.9 /deno /usr/local/bin/deno
+
 COPY requirements.txt .
 RUN pip install --no-cache-dir --disable-pip-version-check -r requirements.txt
 

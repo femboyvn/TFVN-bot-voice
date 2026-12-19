@@ -28,6 +28,8 @@ Receiving other people's audio depends on Discord's DAVE encryption. The bot dec
 
 - Python 3.12+
 - FFmpeg available on `PATH`
+- [Deno](https://deno.com/) 2.3+ available on `PATH` for YouTube playback.
+  The `yt-dlp[default]` dependency includes the JavaScript challenge solver.
 - A Discord application with the **Message Content Intent** enabled
 
 ## Local setup
@@ -323,7 +325,7 @@ into the `teencode-models`
 volume and does not publish its port. The package is private until its GitHub
 visibility is changed; `docker login ghcr.io` is required while it stays
 private. Set `HF_TOKEN` when the Hugging Face model repo is private.
-The bot container includes FFmpeg, runs as an unprivileged user, and uses a read-only
+The bot container includes FFmpeg and Deno, runs as an unprivileged user, and uses a read-only
 root filesystem with temporary runtime storage under `/tmp`. Soundboard clips live on
 the `soundboard-data` volume at `/data/soundboard` (`SOUNDBOARD_DATA_DIR`). Local runs
 default to `data/soundboard/` in the working directory. Set the `R2_*` variables to
