@@ -12,10 +12,24 @@ that channel's text chat aloud (via gTTS).
 User-facing Discord replies and spoken TTS phrases are in **Vietnamese** (customer UI).
 Source comments, logs, and this README stay in English.
 
+## Recording
+
+`!tfd record` joins your voice channel and posts one shared **Ghi âm** panel. It does not start a take by itself. Anyone in that voice channel can press **Bắt đầu** or **Dừng**. People outside the channel cannot.
+
+A take stores separate time-aligned MP3s: one per person who speaks, plus `music.mp3`, `tts.mp3`, and `soundboard.mp3`. Music is kept at full volume, not the ducked level heard in the call. The panel shows the elapsed time and how many people have spoken. When the take stops, the bot posts a track list in the same text channel and attaches `take.zip` when Discord accepts the file.
+
+Pressing **Dừng** is one way to finish. The take also finishes when the bot leaves, is force-disconnected, or the voice channel is deleted, and when it reaches `RECORDING_MAX_MINUTES` (default 120) or `RECORDING_MAX_BYTES` (default 2 GiB). A person leaving the room does not stop the take; later speech from that same account continues on their MP3.
+
+Files are written under `RECORDING_DATA_DIR` (local default `data/recordings`, Compose volume `/data/recordings`). Do not point this at the read-only container root or `/tmp`. Each stem is sealed into a finished MP3 chunk about every 15 seconds, and a checkpoint records those chunks. If the bot stops mid-take, the open chunk is lost and the sealed chunks stay on disk. The next startup joins them into a zip, posts a recovery note in the saved text channel, and says the unfinished tail may be missing. Finished sessions are deleted after `RECORDING_RETENTION_DAYS` (default 7). When the existing R2 settings are present, the zip is uploaded under `RECORDING_R2_PREFIX` (default `recordings`) and the channel is told that sync succeeded. A failed upload keeps the local zip. If the zip is too large for Discord and the upload worked, the message includes a 24-hour download link.
+
+Receiving other people's audio depends on Discord's DAVE encryption. The bot decrypts inbound voice with the session discord.py already keeps for sending. Confirm a real two-person take before relying on the speaker tracks.
+
 ## Requirements
 
 - Python 3.12+
 - FFmpeg available on `PATH`
+- [Deno](https://deno.com/) 2.3+ available on `PATH` for YouTube playback.
+  The `yt-dlp[default]` dependency includes the JavaScript challenge solver.
 - A Discord application with the **Message Content Intent** enabled
 
 ## Local setup
@@ -38,6 +52,12 @@ matched to a YouTube result.
 
 Default TTS language is Vietnamese (`TTS_LANG=vi`). Override with `TTS_LANG=en` if needed.
 
+When `TTS_NORMALIZER_URL` is set, Vietnamese speech is standardized first by the
+[TFVN-TTS-standardlization](https://github.com/femboyvn/TFVN-TTS-standardlization)
+service (`POST /normalize`). Teencode such as `c oi, e nho c qua` is spoken as
+standard Vietnamese. Other `TTS_LANG` values skip that step. If the service
+fails, the bot speaks the original text.
+
 ## Commands
 
 The default prefix is `!tfd `, including the trailing space.
@@ -47,6 +67,7 @@ The default prefix is `!tfd `, including the trailing space.
 | `!tfd help` | Open the interactive help menu (topic selector). `!tfd help <command>` shows one command |
 | `!tfd music` / `/music` | Join your VC and open its shared interactive music panel |
 | `!tfd soundboard` / `/soundboard` | Join your VC, open the music panel, and open the custom soundboard |
+| `!tfd record` / `/record` | Join your VC and open the shared recording panel |
 | `!tfd playlist` / `/playlist` | Open personal or server playlists; `!tfd help playlist` lists editing commands |
 | `!tfd join` | Join your VC and monitor that channel's **text chat** (TTS) |
 | `!tfd leave` | Stop music, end chat reading, and leave voice |
@@ -243,6 +264,8 @@ normal rebuilds; `docker compose down -v` deletes named volumes and their data.
 
 While a session is active, the bot stays in the VC even after the music queue goes idle.
 Chat TTS requires `TTS_ENABLED=true` (default) and network access for gTTS.
+Vietnamese lines also call the teencode normalizer when `TTS_NORMALIZER_URL`
+is set.
 
 If music is playing when someone types in VC chat, the bot **ducks** the track (lowers
 music volume), speaks the message over it, then restores full music volume. Tune with
@@ -262,6 +285,7 @@ src/
   session.py      # join-session: monitor VC text chat via TTS
   ducking.py      # mix TTS over music with volume ducking
   tts.py          # text-to-speech for voice announcements
+  tts_normalize.py # teencode standardization client (POST /normalize)
   voice.py        # voice connection and retry policy
   cogs/music.py   # user-facing commands (Vietnamese replies)
   soundboard.py    # per-guild clip store, MyInstants/YouTube ingest
@@ -293,7 +317,15 @@ docker compose logs -f bot
 ```
 
 Stop it with `docker compose down`. Set `BOT_IMAGE` to override the default local image
-name. The container includes FFmpeg, runs as an unprivileged user, and uses a read-only
+name. Compose also starts `ghcr.io/femboyvn/tfvn-tts-standardlization:latest` as
+`tts-normalizer` and sets `TTS_NORMALIZER_URL=http://tts-normalizer:8080`.
+The normalizer defaults to the public model `tfvn/TTS-standardlization`.
+Override it with `TEENCODE_HF_REPO`. That container downloads the ONNX model
+into the `teencode-models`
+volume and does not publish its port. The package is private until its GitHub
+visibility is changed; `docker login ghcr.io` is required while it stays
+private. Set `HF_TOKEN` when the Hugging Face model repo is private.
+The bot container includes FFmpeg and Deno, runs as an unprivileged user, and uses a read-only
 root filesystem with temporary runtime storage under `/tmp`. Soundboard clips live on
 the `soundboard-data` volume at `/data/soundboard` (`SOUNDBOARD_DATA_DIR`). Local runs
 default to `data/soundboard/` in the working directory. Set the `R2_*` variables to

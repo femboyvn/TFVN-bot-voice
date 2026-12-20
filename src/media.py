@@ -70,11 +70,6 @@ YTDL_FORMAT_OPTIONS: dict[str, Any] = {
     "default_search": "ytsearch",
     "quiet": True,
     "no_warnings": True,
-    "extractor_args": {
-        "youtube": {
-            "player_client": ["android_tv", "ios", "android"],
-        }
-    },
 }
 
 YTDL_SEARCH_OPTIONS: dict[str, Any] = {

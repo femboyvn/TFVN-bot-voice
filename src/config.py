@@ -10,6 +10,12 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 from .tts import normalize_tts_language
+from .tts_normalize import (
+    DEFAULT_NORMALIZER_TIMEOUT,
+    MAX_NORMALIZER_TIMEOUT,
+    MIN_NORMALIZER_TIMEOUT,
+    normalize_tts_normalizer_url,
+)
 
 DEFAULT_SOUNDBOARD_DATA_DIR = "data/soundboard"
 DEFAULT_SOUNDBOARD_MAX_SECONDS = 12
@@ -18,6 +24,17 @@ DEFAULT_SOUNDBOARD_MAX_BYTES = 1_500_000
 DEFAULT_SOUNDBOARD_CACHE_DAYS = 7
 DEFAULT_R2_PREFIX = "soundboard"
 DEFAULT_PLAYLIST_DB_PATH = "data/playlists/playlists.db"
+DEFAULT_RECORDING_DATA_DIR = "data/recordings"
+DEFAULT_RECORDING_MAX_MINUTES = 120
+DEFAULT_RECORDING_RETENTION_DAYS = 7
+DEFAULT_RECORDING_MAX_BYTES = 2_147_483_648
+DEFAULT_RECORDING_R2_PREFIX = "recordings"
+MIN_RECORDING_MINUTES = 1
+MAX_RECORDING_MINUTES = 240
+MIN_RECORDING_RETENTION_DAYS = 1
+MAX_RECORDING_RETENTION_DAYS = 90
+MIN_RECORDING_BYTES = 64 * 1024 * 1024
+MAX_RECORDING_BYTES = 20 * 1024 * 1024 * 1024
 MIN_SOUNDBOARD_SECONDS = 1
 MAX_SOUNDBOARD_SECONDS = 30
 MIN_SOUNDBOARD_SOUNDS = 1
@@ -77,6 +94,9 @@ class Settings:
     player_idle_timeout: float = 300.0
     tts_enabled: bool = True
     tts_lang: str = "vi"
+    # Optional TFVN-TTS-standardlization base URL. Empty skips standardization.
+    tts_normalizer_url: str = ""
+    tts_normalizer_timeout: float = DEFAULT_NORMALIZER_TIMEOUT
     # Music gain (0–1) while session/chat TTS is mixed over a playing track.
     music_duck_level: float = 0.2
     # Optional Spotify Web API credentials. Track URLs still work via oEmbed
@@ -93,6 +113,11 @@ class Settings:
     playlist_max_tracks: int = 100
     playlist_max_server: int = 20
     playlist_backup_minutes: int = 0
+    recording_data_dir: str = DEFAULT_RECORDING_DATA_DIR
+    recording_max_minutes: int = DEFAULT_RECORDING_MAX_MINUTES
+    recording_retention_days: int = DEFAULT_RECORDING_RETENTION_DAYS
+    recording_max_bytes: int = DEFAULT_RECORDING_MAX_BYTES
+    recording_r2_prefix: str = DEFAULT_RECORDING_R2_PREFIX
     r2_account_id: str = ""
     r2_endpoint: str = ""
     r2_access_key_id: str = ""
@@ -122,6 +147,17 @@ class Settings:
             raise ConfigurationError(
                 "TTS_LANG must be a supported gTTS language code"
             ) from exc
+
+        raw_normalizer_url = environment.get("TTS_NORMALIZER_URL", "")
+        try:
+            tts_normalizer_url = normalize_tts_normalizer_url(raw_normalizer_url)
+        except ValueError as exc:
+            raise ConfigurationError(str(exc)) from exc
+        tts_normalizer_timeout = _read_float(
+            environment,
+            "TTS_NORMALIZER_TIMEOUT",
+            DEFAULT_NORMALIZER_TIMEOUT,
+        )
 
         spotify_client_id = environment.get("SPOTIFY_CLIENT_ID", "").strip()
         spotify_client_secret = environment.get("SPOTIFY_CLIENT_SECRET", "").strip()
@@ -171,6 +207,8 @@ class Settings:
             player_idle_timeout=_read_float(environment, "PLAYER_IDLE_TIMEOUT", 300.0),
             tts_enabled=_read_bool(environment, "TTS_ENABLED", True),
             tts_lang=tts_lang,
+            tts_normalizer_url=tts_normalizer_url,
+            tts_normalizer_timeout=tts_normalizer_timeout,
             music_duck_level=_read_float(environment, "MUSIC_DUCK_LEVEL", 0.2),
             spotify_client_id=spotify_client_id,
             spotify_client_secret=spotify_client_secret,
@@ -212,6 +250,33 @@ class Settings:
             playlist_max_tracks=_read_int(environment, "PLAYLIST_MAX_TRACKS", 100),
             playlist_max_server=_read_int(environment, "PLAYLIST_MAX_SERVER", 20),
             playlist_backup_minutes=_read_int(environment, "PLAYLIST_BACKUP_MINUTES", 0),
+            recording_data_dir=(
+                environment.get(
+                    "RECORDING_DATA_DIR", DEFAULT_RECORDING_DATA_DIR
+                ).strip()
+                or DEFAULT_RECORDING_DATA_DIR
+            ),
+            recording_max_minutes=_read_int(
+                environment,
+                "RECORDING_MAX_MINUTES",
+                DEFAULT_RECORDING_MAX_MINUTES,
+            ),
+            recording_retention_days=_read_int(
+                environment,
+                "RECORDING_RETENTION_DAYS",
+                DEFAULT_RECORDING_RETENTION_DAYS,
+            ),
+            recording_max_bytes=_read_int(
+                environment,
+                "RECORDING_MAX_BYTES",
+                DEFAULT_RECORDING_MAX_BYTES,
+            ),
+            recording_r2_prefix=(
+                environment.get(
+                    "RECORDING_R2_PREFIX", DEFAULT_RECORDING_R2_PREFIX
+                ).strip()
+                or DEFAULT_RECORDING_R2_PREFIX
+            ),
         )
         settings._validate()
         return settings
@@ -229,6 +294,24 @@ class Settings:
             raise ConfigurationError("PLAYER_IDLE_TIMEOUT must be positive")
         if not self.tts_lang:
             raise ConfigurationError("TTS_LANG cannot be empty")
+        try:
+            if normalize_tts_normalizer_url(self.tts_normalizer_url) != (
+                self.tts_normalizer_url
+            ):
+                raise ValueError("not canonical")
+        except ValueError as exc:
+            raise ConfigurationError(
+                "TTS_NORMALIZER_URL must be an http or https base URL"
+            ) from exc
+        if not (
+            MIN_NORMALIZER_TIMEOUT
+            <= self.tts_normalizer_timeout
+            <= MAX_NORMALIZER_TIMEOUT
+        ):
+            raise ConfigurationError(
+                "TTS_NORMALIZER_TIMEOUT must be between "
+                f"{MIN_NORMALIZER_TIMEOUT} and {MAX_NORMALIZER_TIMEOUT}"
+            )
         try:
             normalize_tts_language(self.tts_lang)
         except ValueError as exc:
@@ -290,3 +373,30 @@ class Settings:
             raise ConfigurationError("PLAYLIST_BACKUP_MINUTES must be between 0 and 10080")
         if self.playlist_backup_minutes and not self.r2_configured:
             raise ConfigurationError("PLAYLIST_BACKUP_MINUTES requires R2 configuration")
+        if not self.recording_data_dir.strip():
+            raise ConfigurationError("RECORDING_DATA_DIR cannot be empty")
+        try:
+            Path(self.recording_data_dir)
+        except (TypeError, ValueError) as exc:
+            raise ConfigurationError("RECORDING_DATA_DIR is not a valid path") from exc
+        if not MIN_RECORDING_MINUTES <= self.recording_max_minutes <= MAX_RECORDING_MINUTES:
+            raise ConfigurationError(
+                "RECORDING_MAX_MINUTES must be between "
+                f"{MIN_RECORDING_MINUTES} and {MAX_RECORDING_MINUTES}"
+            )
+        if not (
+            MIN_RECORDING_RETENTION_DAYS
+            <= self.recording_retention_days
+            <= MAX_RECORDING_RETENTION_DAYS
+        ):
+            raise ConfigurationError(
+                "RECORDING_RETENTION_DAYS must be between "
+                f"{MIN_RECORDING_RETENTION_DAYS} and {MAX_RECORDING_RETENTION_DAYS}"
+            )
+        if not MIN_RECORDING_BYTES <= self.recording_max_bytes <= MAX_RECORDING_BYTES:
+            raise ConfigurationError(
+                "RECORDING_MAX_BYTES must be between "
+                f"{MIN_RECORDING_BYTES} and {MAX_RECORDING_BYTES}"
+            )
+        if not self.recording_r2_prefix.strip():
+            raise ConfigurationError("RECORDING_R2_PREFIX cannot be empty")

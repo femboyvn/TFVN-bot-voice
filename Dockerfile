@@ -16,10 +16,13 @@ RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g' \
 
 WORKDIR /app
 
+COPY --from=denoland/deno:bin-2.9.9 /deno /usr/local/bin/deno
+
 COPY requirements.txt .
 RUN pip install --no-cache-dir --disable-pip-version-check -r requirements.txt
 
-RUN mkdir -p /data/playlists && chown bot:bot /data/playlists
+RUN mkdir -p /data/playlists /data/recordings \
+    && chown bot:bot /data/playlists /data/recordings
 
 COPY --chown=bot:bot main.py ./
 COPY --chown=bot:bot src ./src

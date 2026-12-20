@@ -14,6 +14,8 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(settings.voice_connect_retries, 3)
         self.assertTrue(settings.tts_enabled)
         self.assertEqual(settings.tts_lang, "vi")
+        self.assertEqual(settings.tts_normalizer_url, "")
+        self.assertEqual(settings.tts_normalizer_timeout, 8.0)
         self.assertEqual(settings.music_duck_level, 0.2)
         self.assertEqual(settings.spotify_client_id, "")
         self.assertEqual(settings.spotify_client_secret, "")
@@ -22,6 +24,11 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(settings.soundboard_max_sounds, 40)
         self.assertEqual(settings.soundboard_max_bytes, 1_500_000)
         self.assertEqual(settings.soundboard_cache_days, 7)
+        self.assertEqual(settings.recording_data_dir, "data/recordings")
+        self.assertEqual(settings.recording_max_minutes, 120)
+        self.assertEqual(settings.recording_retention_days, 7)
+        self.assertEqual(settings.recording_max_bytes, 2_147_483_648)
+        self.assertEqual(settings.recording_r2_prefix, "recordings")
         self.assertEqual(settings.r2_bucket, "")
         self.assertFalse(settings.r2_configured)
         self.assertNotIn("secret", repr(settings))
@@ -88,6 +95,42 @@ class SettingsTests(unittest.TestCase):
         )
 
         self.assertEqual(settings.tts_lang, "zh-CN")
+
+    def test_accepts_teencode_normalizer_url(self) -> None:
+        settings = Settings.from_env(
+            {
+                "DISCORD_TOKEN": "secret",
+                "TTS_NORMALIZER_URL": " HTTP://tts-normalizer:8080/normalize/ ",
+                "TTS_NORMALIZER_TIMEOUT": "3.5",
+            }
+        )
+
+        self.assertEqual(settings.tts_normalizer_url, "http://tts-normalizer:8080")
+        self.assertEqual(settings.tts_normalizer_timeout, 3.5)
+
+    def test_blank_normalizer_url_is_unset(self) -> None:
+        settings = Settings.from_env(
+            {
+                "DISCORD_TOKEN": "secret",
+                "TTS_NORMALIZER_URL": "   ",
+            }
+        )
+
+        self.assertEqual(settings.tts_normalizer_url, "")
+
+    def test_rejects_invalid_normalizer_url_and_timeout(self) -> None:
+        invalid = (
+            {"TTS_NORMALIZER_URL": "ftp://tts-normalizer"},
+            {"TTS_NORMALIZER_URL": "http://user:pass@tts-normalizer"},
+            {"TTS_NORMALIZER_URL": "http://tts-normalizer/other"},
+            {"TTS_NORMALIZER_TIMEOUT": "0"},
+            {"TTS_NORMALIZER_TIMEOUT": "90"},
+            {"TTS_NORMALIZER_TIMEOUT": "fast"},
+        )
+        for extra in invalid:
+            with self.subTest(extra=extra):
+                with self.assertRaises(ConfigurationError):
+                    Settings.from_env({"DISCORD_TOKEN": "secret", **extra})
 
     def test_rejects_unsupported_tts_language_code(self) -> None:
         with self.assertRaisesRegex(ConfigurationError, "TTS_LANG"):
@@ -259,6 +302,20 @@ class SettingsTests(unittest.TestCase):
             with self.subTest(key=key, value=value):
                 with self.assertRaisesRegex(ConfigurationError, key):
                     Settings.from_env({"DISCORD_TOKEN": "secret", key: value})
+
+    def test_rejects_out_of_range_recording_limits(self) -> None:
+        with self.assertRaises(ConfigurationError):
+            Settings.from_env(
+                {"DISCORD_TOKEN": "secret", "RECORDING_MAX_MINUTES": "0"}
+            )
+        with self.assertRaises(ConfigurationError):
+            Settings.from_env(
+                {"DISCORD_TOKEN": "secret", "RECORDING_RETENTION_DAYS": "0"}
+            )
+        with self.assertRaises(ConfigurationError):
+            Settings.from_env(
+                {"DISCORD_TOKEN": "secret", "RECORDING_MAX_BYTES": "10"}
+            )
 
     def test_playlist_backups_require_r2_and_accept_complete_configuration(self) -> None:
         environment = {"DISCORD_TOKEN": "secret", "PLAYLIST_BACKUP_MINUTES": "60"}
