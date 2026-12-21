@@ -3,6 +3,8 @@ discord-ext-voice-recv>=0.5.2a179
 python-dotenv==1.2.4
 # discord.py[voice] 2.7.1 requires PyNaCl <1.6.
 PyNaCl==1.5.0
+# discord.py 2.7.1 never calls davey 0.2 prepare_transition, so voice stays silent.
+davey==0.1.7
 boto3>=1.45.5,<2.0.0
 # pyaudio==0.2.14
 yt-dlp[default]==2026.12.12
