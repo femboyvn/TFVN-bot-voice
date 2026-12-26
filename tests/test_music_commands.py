@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 import discord
 from discord.ext import commands
 
+from src.config import Settings
 from src.media import MediaBatch, MediaExtractionError, QueuedTrack, SearchResult
 from src.cogs.music import MusicCog
 from src.voice import VoiceConnectionFailed
@@ -24,9 +25,135 @@ from src.music_ui import (
 from src.player import GuildAudioSettings, JumpResult, PlayerManager
 from src.playlists import PlaybackSession
 from src.recording import RecordingService, SyncResult, _write_take_zip
-from src.session import SessionManager
+from src.session import DEFAULT_SPEECH_QUEUE_MAX, SessionManager
 from src.soundboard import SoundboardEntry
+from src.tts import TextToSpeech
 from tests.test_recording import MemoryEncoder
+
+
+class ChatRejoinTests(unittest.IsolatedAsyncioTestCase):
+    """Drive the real session, command, and connection paths without Discord."""
+
+    async def asyncSetUp(self) -> None:
+        self.channel = MagicMock(spec=discord.VoiceChannel, id=7)
+        self.channel.name = "Phòng nhạc"
+        self.channel.connect = AsyncMock(side_effect=self._connect)
+        self.guild = Mock(id=1, voice_client=None)
+        self.guild.get_channel.return_value = self.channel
+        self.bot = Mock(loop=asyncio.get_running_loop(), user=Mock(id=55))
+        self.bot.get_guild.return_value = self.guild
+        self.author = Mock(id=10, bot=False, display_name="Lan")
+        self.author.voice.channel = self.channel
+        self.ctx = Mock(
+            guild=self.guild, author=self.author, prefix="!tfd ", send=AsyncMock()
+        )
+        tts = TextToSpeech(lang="vi")
+        self.sessions = SessionManager(self.bot, tts, volume=0.7)
+        players = PlayerManager(
+            self.bot, Mock(), volume=0.7, idle_timeout=60, tts=tts,
+            keep_connected=self.sessions.keep_connected,
+        )
+        self.sessions.bind_players(players)
+        self.cog = MusicCog(
+            self.bot, Settings(discord_token="test", voice_connect_retries=1),
+            Mock(), players, self.sessions, Mock(), Mock(clear_playback=AsyncMock()),
+        )
+        self.addAsyncCleanup(self.sessions.close_all)
+        self.addAsyncCleanup(players.close_all)
+        self.addAsyncCleanup(self.cog.music_ui.close)
+        self.synthesis = self.enterContext(
+            patch.object(TextToSpeech, "create_audio_source", return_value=(Mock(), None))
+        )
+
+    async def _connect(self, **kwargs: object) -> discord.VoiceClient:
+        client = MagicMock(spec=kwargs["cls"], channel=self.channel)
+        client.is_connected.return_value = True
+        client.is_playing.return_value = client.is_paused.return_value = False
+        client.play.side_effect = lambda source, *, after: after(None)
+        client.disconnect.side_effect = lambda **kw: setattr(
+            self.guild, "voice_client", None
+        )
+        self.guild.voice_client = client
+        return client
+
+    async def _chat(self, text: str, *, channel_id: int = 7) -> None:
+        await self.cog.on_message(Mock(
+            guild=self.guild, author=self.author, channel=Mock(id=channel_id),
+            clean_content=text,
+        ))
+
+    async def _turn_off_and_leave(self) -> None:
+        await self.cog.join.callback(self.cog, self.ctx)
+        interaction = MagicMock(guild=self.guild, user=self.author, extras={})
+        await self.cog.ui_toggle_chat_reading(interaction, 1, 7)
+        await self._chat("Không đọc khi đang tắt")
+        await self.cog.leave.callback(self.cog, self.ctx)
+        self.assertFalse(self.sessions.is_active(1))
+        self.assertIsNone(self.guild.voice_client)
+        self.assertIsNone(self.cog.music_ui.get(1))
+
+    async def test_join_without_panel_reads_after_off_leave_and_late_disconnect(self) -> None:
+        await self._turn_off_and_leave()
+        await self.cog.join.callback(self.cog, self.ctx)
+        confirmation = self.ctx.send.await_args.args[0]
+        self.assertIn("Đã bật đọc tin nhắn", confirmation)
+        self.assertIn("<#7>", confirmation)
+        await self.cog.on_voice_state_update(
+            Mock(id=55, bot=True, guild=self.guild), Mock(channel=self.channel),
+            Mock(channel=None),
+        )
+        self.assertTrue(self.cog.ui_chat_reading_enabled(1))
+        await self._chat("Kênh khác", channel_id=8)
+        await self._chat("!tfd join")
+        await self._chat("Chào lần nữa")
+        await asyncio.wait_for(self.sessions.get(1)._queue.join(), 1)
+        self.synthesis.assert_called_once_with("Chào lần nữa", volume=0.7)
+        self.guild.voice_client.play.assert_called_once()
+
+    async def test_join_reads_first_chat_while_reconnecting_only_in_requested_room(self) -> None:
+        await self._turn_off_and_leave()
+
+        async def reconnect(**kwargs: object) -> discord.VoiceClient:
+            await self._chat("Câu đầu")
+            await self._chat("Kênh khác", channel_id=8)
+            await self._chat("!tfd join")
+            return await self._connect(**kwargs)
+
+        self.channel.connect.side_effect = reconnect
+        await self.cog.join.callback(self.cog, self.ctx)
+        await self._chat("Câu sau")
+        await asyncio.wait_for(self.sessions.get(1)._queue.join(), 1)
+        self.assertEqual(
+            [call.args[0] for call in self.synthesis.call_args_list],
+            ["Câu đầu", "Câu sau"],
+        )
+
+    async def test_rejoin_drops_failed_attempts_and_chat_before_the_command(self) -> None:
+        async def fail(**kwargs: object) -> None:
+            await self._chat("Chưa vào được")
+            raise discord.ClientException("Connection lost")
+
+        self.channel.connect.side_effect = fail
+        await self.cog.join.callback(self.cog, self.ctx)
+        self.assertFalse(self.sessions.is_active(1))
+        await self._chat("Ngoài phiên")
+        self.channel.connect.side_effect = self._connect
+        await self.cog.join.callback(self.cog, self.ctx)
+        await self._chat("Phiên mới")
+        await asyncio.wait_for(self.sessions.get(1)._queue.join(), 1)
+        self.synthesis.assert_called_once_with("Phiên mới", volume=0.7)
+
+    async def test_join_buffers_at_most_one_speech_queue_of_new_chat(self) -> None:
+        async def reconnect(**kwargs: object) -> discord.VoiceClient:
+            for index in range(DEFAULT_SPEECH_QUEUE_MAX + 2):
+                await self._chat(f"Tin {index}")
+            return await self._connect(**kwargs)
+
+        self.channel.connect.side_effect = reconnect
+        await self.cog.join.callback(self.cog, self.ctx)
+        await asyncio.wait_for(self.sessions.get(1)._queue.join(), 2)
+        self.assertEqual(self.synthesis.call_count, DEFAULT_SPEECH_QUEUE_MAX)
+        self.assertEqual(self.synthesis.call_args_list[0].args[0], "Tin 2")
 
 
 class StopVsLeaveTests(unittest.IsolatedAsyncioTestCase):

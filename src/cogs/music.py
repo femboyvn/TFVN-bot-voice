@@ -10,6 +10,7 @@ import contextlib
 import logging
 import shlex
 import time
+from collections import deque
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
@@ -78,7 +79,12 @@ from ..playlists import (
     PlaylistStore,
     SavedPlaylist,
 )
-from ..session import SessionManager, voice_event_announcement
+from ..session import (
+    DEFAULT_SPEECH_QUEUE_MAX,
+    SessionManager,
+    VoiceSession,
+    voice_event_announcement,
+)
 from ..soundboard import (
     InstantHit,
     S3ObjectStore,
@@ -168,6 +174,7 @@ class MusicCog(commands.Cog, name="Music"):
         self._recording_exports: dict[int, asyncio.Task[str]] = {}
         self._recording_announcements: set[asyncio.Task[None]] = set()
         self._operation_locks: dict[int, asyncio.Lock] = {}
+        self._joining_chats: dict[tuple[int, int], deque[discord.Message]] = {}
         self._join_announce_tasks: set[asyncio.Task[None]] = set()
         self._restored = False
         self._restoring = False
@@ -264,7 +271,17 @@ class MusicCog(commands.Cog, name="Music"):
         if not await self._require_chat_tts(ctx):
             return
         async with self._operation_lock(ctx.guild.id):
-            voice_client = await self._connect_for_context(ctx)
+            # Discord can deliver chat while the voice handshake is still running.
+            # Keep only this attempt's new messages, scoped to the requested room.
+            room_id = getattr(member_voice_channel(ctx.author), "id", None)
+            key = (ctx.guild.id, room_id)
+            pending: deque[discord.Message] = deque(maxlen=DEFAULT_SPEECH_QUEUE_MAX)
+            if room_id is not None:
+                self._joining_chats[key] = pending
+            try:
+                voice_client = await self._connect_for_context(ctx)
+            finally:
+                self._joining_chats.pop(key, None)
             if voice_client is None:
                 return
 
@@ -279,12 +296,14 @@ class MusicCog(commands.Cog, name="Music"):
 
             already = self.sessions.is_active(ctx.guild.id)
             session = self.sessions.start(ctx.guild, channel)
-            action = "Đang trong phiên" if already else "Đã vào"
+            if channel.id == room_id:
+                for message in pending:
+                    self._offer_chat_message(session, message)
+            status = "Đọc tin nhắn đang bật" if already else "Đã bật đọc tin nhắn"
             await self.music_ui.refresh(ctx.guild.id)
         await ctx.send(
-            f"{action}: đang theo dõi chat của **{discord.utils.escape_markdown(session.voice_channel_name)}**. "
-            "Tin nhắn tại đó sẽ được đọc bằng TTS. Dùng "
-            f"`{ctx.prefix}leave` để thoát."
+            f"{status}. Bot đang theo dõi chat của kênh thoại <#{channel.id}>. "
+            f"Dùng `{ctx.prefix}leave` để thoát."
         )
 
     @commands.hybrid_command(
@@ -988,10 +1007,17 @@ class MusicCog(commands.Cog, name="Music"):
         if not self.settings.tts_enabled:
             return
 
+        pending = self._joining_chats.get((message.guild.id, message.channel.id))
+        if pending is not None:
+            pending.append(message)
+            return
+
         session = self.sessions.get(message.guild.id)
         if session is None or not session.active:
             return
+        self._offer_chat_message(session, message)
 
+    def _offer_chat_message(self, session: VoiceSession, message: discord.Message) -> None:
         # Prefer clean_content so mentions are readable speech.
         content = message.clean_content or message.content or ""
         author = getattr(message.author, "display_name", None) or str(message.author)

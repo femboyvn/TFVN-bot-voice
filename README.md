@@ -267,7 +267,10 @@ normal rebuilds; `docker compose down -v` deletes named volumes and their data.
 ### Voice-chat session (join + monitor)
 
 1. Join a voice channel yourself.
-2. Run `!tfd join` (in any text channel, or in the VC chat).
+2. Run `!tfd join` in any text channel or in the VC chat. This turns **Đọc tin nhắn**
+   back on even if you disabled it before leaving. The reply links to the voice
+   channel being read. During connection, the bot holds up to 24 new messages from
+   that room in memory and discards them if the join fails.
 3. Type in that **voice channel's text chat** — the bot speaks the message body
    (name prefix is off by default).
    While the bot is in a voice channel, **Thông báo người tham gia** (on by default)
