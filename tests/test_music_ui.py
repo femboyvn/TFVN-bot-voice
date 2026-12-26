@@ -1133,6 +1133,24 @@ class PanelManagerTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("TTS: Tắt", info)
             self.assertNotIn("Tham gia: Bật", info)
 
+    async def test_failed_repost_keeps_existing_panel_usable(self) -> None:
+        manager = MusicPanelManager(_Actions(_snapshot()))
+        self.addAsyncCleanup(manager.close)
+        message = MagicMock(id=100, edit=AsyncMock())
+        await manager.post_panel(MagicMock(send=AsyncMock(return_value=message)), 1, 2)
+        old = manager.get(1)
+        rejected = discord.Forbidden(MagicMock(status=403, reason="Forbidden"), "Denied")
+        destination = MagicMock(send=AsyncMock(side_effect=rejected))
+
+        with self.assertRaises(discord.Forbidden):
+            await manager.post_panel(destination, 1, 2)
+
+        self.assertIs(manager.get(1), old)
+        self.assertFalse(old.view.is_finished())
+        message.edit.assert_not_awaited()
+        await manager.refresh(1)
+        message.edit.assert_awaited_once()
+
     async def test_posting_fresh_panel_disables_previous_panel(self) -> None:
         actions = _Actions(_snapshot())
         manager = MusicPanelManager(actions)

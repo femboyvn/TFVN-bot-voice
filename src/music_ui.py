@@ -1687,15 +1687,16 @@ class MusicPanelManager:
     ) -> discord.Message:
         lock = self._post_locks.setdefault(guild_id, asyncio.Lock())
         async with lock:
-            old = self.registry.pop(guild_id)
-            if old is not None:
-                await self._disable_record(old)
             snapshot = self.actions.ui_snapshot(guild_id)
             view = MusicPanelView(self.actions, self, guild_id, voice_channel_id, snapshot)
-            message = await destination.send(
-                embed=self._panel_embed(guild_id, voice_channel_id, snapshot),
-                view=view,
-            )
+            try:
+                message = await destination.send(
+                    embed=self._panel_embed(guild_id, voice_channel_id, snapshot),
+                    view=view,
+                )
+            except discord.HTTPException:
+                view.stop()
+                raise
             record = MusicPanelRecord(
                 guild_id,
                 voice_channel_id,
@@ -1705,10 +1706,10 @@ class MusicPanelManager:
                 pending_snapshot=snapshot,
             )
             view._registered = True
-            self.registry.put(record)
-            # A player event may have occurred while destination.send awaited
-            # Discord with no registry record present. Re-render from a fresh
-            # snapshot after registration so that event cannot be lost.
+            old = self.registry.put(record)
+            if old is not None:
+                await self._disable_record(old)
+            # Player events during the send went to the previous panel.
             fresh_snapshot = self.actions.ui_snapshot(guild_id)
             if fresh_snapshot != snapshot:
                 await self.refresh(guild_id, fresh_snapshot)

@@ -158,7 +158,8 @@ When `TTS_ENABLED=false`, the bot disables speech controls and directs
 change music volume and the automatic panel bump interval.
 
 Only one panel is active per Discord server during the current process. Opening a new
-panel disables the old one. An automatic bump sends a fresh panel at the bottom of
+panel disables the old one only after Discord accepts the replacement.
+An automatic bump sends a fresh panel at the bottom of
 the same text channel and then deletes the superseded panel, without changing music,
 queue, voice-room binding, or TTS state. If deleting the old message fails, its
 controls are disabled instead. Automatic bumps pause while the bot is disconnected.
