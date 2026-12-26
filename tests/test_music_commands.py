@@ -70,6 +70,24 @@ class StopVsLeaveTests(unittest.IsolatedAsyncioTestCase):
         typing_context.__aexit__ = AsyncMock(return_value=None)
         self.ctx.typing = Mock(return_value=typing_context)
 
+    async def test_missing_argument_shows_localized_usage_with_the_actual_prefix(self) -> None:
+        self.ctx.command = self.cog.play
+        self.ctx.prefix = "?"
+        error = commands.MissingRequiredArgument(self.cog.play.clean_params["query"])
+        await self.cog.cog_command_error(self.ctx, error)
+        message = self.ctx.send.await_args.args[0]
+        self.assertIn("?play <URL hoặc từ khóa>", message)
+        self.assertNotIn("query", message)
+
+    async def test_forbidden_panel_post_explains_required_permissions(self) -> None:
+        self.ctx.command = self.cog.music
+        denied = discord.Forbidden(Mock(status=403, reason="Forbidden"), "Denied")
+        await self.cog.cog_command_error(self.ctx, commands.CommandInvokeError(denied))
+        message = self.ctx.send.await_args.args[0]
+        self.assertIn("quyền", message)
+        self.assertIn("gửi tin nhắn", message.lower())
+        self.assertNotIn("log", message)
+
     async def test_stop_with_session_keeps_connection_and_session(self) -> None:
         self.sessions.is_active.return_value = True
         player = Mock()

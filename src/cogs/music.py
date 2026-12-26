@@ -20,6 +20,7 @@ import discord
 from discord.ext import commands
 
 from ..config import Settings
+from ..help_ui import COMMAND_HELP, normalize_help_prefix
 from ..media import (
     MediaBatch,
     MediaExtractionError,
@@ -2555,19 +2556,33 @@ class MusicCog(commands.Cog, name="Music"):
         ctx: commands.Context[Any],
         error: commands.CommandError,
     ) -> None:
-        if isinstance(error, commands.MissingRequiredArgument):
-            await ctx.send(
-                f"Thiếu `{error.param.name}`. Dùng `{ctx.prefix}help {ctx.command}`."
-            )
+        if isinstance(error, commands.UserInputError):
+            prefix = normalize_help_prefix(ctx.prefix)
+            name = str(ctx.command)
+            usage = COMMAND_HELP.get(name, ("", ""))[0]
+            hint = f"{prefix}{name} {usage}" if usage else f"{prefix}help {name}"
+            if isinstance(error, commands.MissingRequiredArgument):
+                await ctx.send(f"Bạn chưa nhập đủ thông tin. Dùng `{hint}`.")
+            elif isinstance(error, commands.ArgumentParsingError):
+                await ctx.send(f"Hãy kiểm tra dấu ngoặc kép. Dùng `{hint}`.")
+            else:
+                await ctx.send(f"Thông tin chưa hợp lệ. Dùng `{hint}`.")
             return
         if isinstance(error, commands.NoPrivateMessage):
             await ctx.send("Lệnh này chỉ dùng được trong máy chủ.")
             return
 
         original = getattr(error, "original", error)
+        if isinstance(original, discord.Forbidden):
+            log.warning("Discord denied permission for command %s", ctx.command)
+            await ctx.send(
+                "Bot thiếu quyền. Hãy nhờ quản trị viên kiểm tra quyền gửi tin nhắn, "
+                "nhúng liên kết và kết nối kênh thoại của bot."
+            )
+            return
         log.error(
             "Command %s failed",
             ctx.command,
             exc_info=(type(original), original, original.__traceback__),
         )
-        await ctx.send("Lệnh thất bại. Kiểm tra log của bot.")
+        await ctx.send("Không thực hiện được lệnh. Hãy thử lại sau ít phút.")
