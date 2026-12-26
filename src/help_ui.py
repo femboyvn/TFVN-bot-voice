@@ -440,7 +440,8 @@ _COMMAND_DETAILS: dict[str, str] = {
     ),
     "join": (
         "Gõ tin trong **chat của kênh thoại** để bot đọc. "
-        "Bot ở lại phòng ngay cả khi hàng đợi nhạc trống."
+        "Bot ở lại phòng ngay cả khi hàng đợi nhạc trống. "
+        "Khi TTS bị tắt, dùng `/music` để nghe nhạc."
     ),
     "leave": "Đây là cách tắt hết nhạc, TTS, và kết nối thoại.",
     "forceleave": (

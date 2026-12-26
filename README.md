@@ -153,9 +153,9 @@ Runtime audio settings are kept in memory. They reset to `DEFAULT_VOLUME`,
 restarts; the automatic panel-bump interval also resets to off. No database
 persistence is performed.
 
-Both speech controls are unavailable when `TTS_ENABLED=false`. In that mode,
-**Cài đặt** still allows music-volume changes, while the inactive TTS fields are hidden
-and left unchanged.
+When `TTS_ENABLED=false`, the bot disables speech controls and directs
+`!tfd join` users to the music command. **Cài đặt âm thanh** still lets you
+change music volume and the automatic panel bump interval.
 
 Only one panel is active per Discord server during the current process. Opening a new
 panel disables the old one. An automatic bump sends a fresh panel at the bottom of

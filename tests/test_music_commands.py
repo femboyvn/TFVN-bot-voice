@@ -195,6 +195,33 @@ class StopVsLeaveTests(unittest.IsolatedAsyncioTestCase):
         self.cog.music_ui.refresh.assert_awaited_once_with(1)
         self.assertIn("theo dõi chat", self.ctx.send.await_args.args[0])
 
+    async def test_disabled_tts_does_not_join_or_suggest_a_silent_session(self) -> None:
+        self.settings.tts_enabled = False
+        self.ctx.prefix = "!bot "
+        self.ctx.guild.voice_client = None
+        channel = MagicMock(spec=discord.VoiceChannel)
+        channel.id = 7
+        self.ctx.author.voice.channel = channel
+        self.sessions.start.return_value.voice_channel_name = "Phòng nhạc"
+        with patch(
+            "src.cogs.music.get_or_connect_voice_client", return_value=Mock(channel=channel),
+        ) as connect:
+            for command, args in (
+                (self.cog.join, ()), (self.cog.name_announce, ("on",)),
+            ):
+                with self.subTest(command=command.name):
+                    self.ctx.send.reset_mock()
+                    await command.callback(self.cog, self.ctx, *args)
+                    self.ctx.send.assert_awaited_once()
+                    message = self.ctx.send.await_args.args[0]
+                    self.assertIn("TTS", message)
+                    self.assertIn("tắt", message)
+                    self.assertIn("!bot music", message)
+                    self.assertNotIn("!bot join", message)
+        connect.assert_not_awaited()
+        self.sessions.start.assert_not_called()
+        self.players.set_audio_settings.assert_not_called()
+
     async def test_join_after_disconnect_ignores_stale_session_room(self) -> None:
         stale_session = Mock()
         stale_session.active = True
@@ -1043,8 +1070,7 @@ class StopVsLeaveTests(unittest.IsolatedAsyncioTestCase):
         self.sessions.get.assert_not_called()
         self.assertEqual(requested, GuildAudioSettings(1.25, 0.8, "en", True))
         self.assertIn("125%", result)
-        self.assertIn("20%", result)
-        self.assertIn("vi", result)
+        self.assertNotIn("Tham gia: Bật", result)
         self.assertIn("chỉ âm lượng nhạc", result.lower())
 
     async def test_panel_audio_settings_reject_outside_room_without_mutation(

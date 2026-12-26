@@ -134,8 +134,10 @@ def _on_off(enabled: bool) -> str:
     return "Bật" if enabled else "Tắt"
 
 
-def format_audio_settings(settings: GuildAudioSettings) -> str:
+def format_audio_settings(settings: GuildAudioSettings, *, tts_available: bool = True) -> str:
     """Render shared audio settings for embeds and confirmations."""
+    if not tts_available:
+        return f"Nhạc: {_format_percentage(settings.music_volume)}% · TTS: Tắt"
     return (
         f"Nhạc: {_format_percentage(settings.music_volume)}% · "
         f"Nhạc còn lại khi TTS: {_format_percentage(settings.duck_level)}% · "
@@ -384,6 +386,8 @@ def build_music_embed(
     snapshot: PlayerSnapshot | None,
     audio_settings: GuildAudioSettings | None = None,
     panel_bump_minutes: int | None = None,
+    *,
+    tts_available: bool = True,
 ) -> discord.Embed:
     """Render the public panel state from an immutable player snapshot."""
     state = snapshot.state if snapshot is not None else PlaybackState.IDLE
@@ -415,7 +419,7 @@ def build_music_embed(
     if audio_settings is not None:
         embed.add_field(
             name="Cài đặt âm thanh",
-            value=format_audio_settings(audio_settings),
+            value=format_audio_settings(audio_settings, tts_available=tts_available),
             inline=False,
         )
     if panel_bump_minutes is not None:
@@ -1077,6 +1081,7 @@ class AudioSettingsMenuView(_RequesterView):
         enabled: bool,
         tts_available: bool,
     ) -> None:
+        enabled = enabled and tts_available
         button.label = _toggle_label(title, enabled)
         button.style = (
             discord.ButtonStyle.success
@@ -1086,6 +1091,15 @@ class AudioSettingsMenuView(_RequesterView):
         button.disabled = not tts_available
 
     def render_embed(self) -> discord.Embed:
+        if not self.panel.actions.ui_tts_available():
+            return discord.Embed(
+                title="Cài đặt âm thanh",
+                description=(
+                    "TTS đang bị tắt. Bạn vẫn có thể chỉnh âm lượng nhạc "
+                    "và thời gian tự đưa bảng lên."
+                ),
+                color=discord.Color.blurple(),
+            )
         return discord.Embed(
             title="Cài đặt âm thanh",
             description=(
@@ -1638,6 +1652,17 @@ class MusicPanelManager:
     def get(self, guild_id: int) -> MusicPanelRecord | None:
         return self.registry.get(guild_id)
 
+    def _panel_embed(
+        self, guild_id: int, voice_channel_id: int, snapshot: PlayerSnapshot | None,
+    ) -> discord.Embed:
+        return build_music_embed(
+            voice_channel_id,
+            snapshot,
+            self.actions.ui_audio_settings(guild_id),
+            self.bump_interval_minutes(guild_id),
+            tts_available=self.actions.ui_tts_available(),
+        )
+
     def bump_interval_minutes(self, guild_id: int) -> int:
         """Return the process-lifetime repost interval; zero means disabled."""
         return self._bump_intervals.get(guild_id, 0)
@@ -1668,12 +1693,7 @@ class MusicPanelManager:
             snapshot = self.actions.ui_snapshot(guild_id)
             view = MusicPanelView(self.actions, self, guild_id, voice_channel_id, snapshot)
             message = await destination.send(
-                embed=build_music_embed(
-                    voice_channel_id,
-                    snapshot,
-                    self.actions.ui_audio_settings(guild_id),
-                    self.bump_interval_minutes(guild_id),
-                ),
+                embed=self._panel_embed(guild_id, voice_channel_id, snapshot),
                 view=view,
             )
             record = MusicPanelRecord(
@@ -1730,12 +1750,7 @@ class MusicPanelManager:
             )
             try:
                 message = await old.destination.send(
-                    embed=build_music_embed(
-                        old.voice_channel_id,
-                        snapshot,
-                        self.actions.ui_audio_settings(guild_id),
-                        self.bump_interval_minutes(guild_id),
-                    ),
+                    embed=self._panel_embed(guild_id, old.voice_channel_id, snapshot),
                     view=view,
                 )
             except (discord.Forbidden, discord.HTTPException):
@@ -1878,11 +1893,8 @@ class MusicPanelManager:
                 record.view.sync(current_snapshot)
                 try:
                     await record.message.edit(
-                        embed=build_music_embed(
-                            record.voice_channel_id,
-                            current_snapshot,
-                            self.actions.ui_audio_settings(guild_id),
-                            self.bump_interval_minutes(guild_id),
+                        embed=self._panel_embed(
+                            guild_id, record.voice_channel_id, current_snapshot,
                         ),
                         view=record.view,
                     )

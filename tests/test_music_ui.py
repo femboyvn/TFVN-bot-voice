@@ -621,6 +621,9 @@ class InteractionViewTests(unittest.IsolatedAsyncioTestCase):
         menu = open_interaction.response.send_message.await_args.kwargs["view"]
         self.assertTrue(menu.read_song_title.disabled)
         self.assertTrue(menu.announce_join.disabled)
+        self.assertIn("Tắt", menu.announce_join.label)
+        self.assertEqual(menu.announce_join.style, discord.ButtonStyle.secondary)
+        self.assertIn("TTS đang bị tắt", menu.render_embed().description)
         self.assertFalse(menu.open_volume_form.disabled)
         volume_interaction = _interaction()
         await menu.open_volume_form.callback(volume_interaction)
@@ -1112,6 +1115,24 @@ class InteractionViewTests(unittest.IsolatedAsyncioTestCase):
 
 
 class PanelManagerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_panel_shows_tts_disabled_even_after_refresh_and_bump(self) -> None:
+        actions = _Actions(_snapshot())
+        actions.tts_available = False
+        manager = MusicPanelManager(actions)
+        self.addAsyncCleanup(manager.close)
+        first = MagicMock(id=1, edit=AsyncMock(), delete=AsyncMock())
+        second = MagicMock(id=2, edit=AsyncMock())
+        destination = MagicMock(send=AsyncMock(side_effect=[first, second]))
+        await manager.post_panel(destination, 1, 2)
+        await manager.refresh(1)
+        await manager.bump_panel(1)
+        calls = [*destination.send.await_args_list, first.edit.await_args, second.edit.await_args]
+        for call in calls:
+            embed = call.kwargs["embed"]
+            info = next(f.value for f in embed.fields if f.name == "Cài đặt âm thanh")
+            self.assertIn("TTS: Tắt", info)
+            self.assertNotIn("Tham gia: Bật", info)
+
     async def test_posting_fresh_panel_disables_previous_panel(self) -> None:
         actions = _Actions(_snapshot())
         manager = MusicPanelManager(actions)

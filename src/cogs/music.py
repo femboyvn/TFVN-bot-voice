@@ -244,10 +244,21 @@ class MusicCog(commands.Cog, name="Music"):
         message = await ctx.send(embed=view.render_embed(), view=view)
         view.message = message
 
+    async def _require_chat_tts(self, ctx: commands.Context[Any]) -> bool:
+        if self.settings.tts_enabled:
+            return True
+        await ctx.send(
+            "TTS đang tắt nên bot không thể đọc tin nhắn. "
+            f"Dùng `{ctx.prefix}music` để mở bảng điều khiển nhạc."
+        )
+        return False
+
     @commands.command()
     @commands.guild_only()
     async def join(self, ctx: commands.Context[Any]) -> None:
         """Join the caller's voice channel and monitor that channel's text chat via TTS."""
+        if not await self._require_chat_tts(ctx):
+            return
         async with self._operation_lock(ctx.guild.id):
             voice_client = await self._connect_for_context(ctx)
             if voice_client is None:
@@ -550,6 +561,8 @@ class MusicCog(commands.Cog, name="Music"):
         the same person says the name only on the first line. The value is
         also stored in the panel settings form and reused by later sessions.
         """
+        if not await self._require_chat_tts(ctx):
+            return
         async with self._operation_lock(ctx.guild.id):
             session = self.sessions.get(ctx.guild.id)
             if session is None or not session.active:
@@ -1987,7 +2000,8 @@ class MusicCog(commands.Cog, name="Music"):
                     panel_bump_minutes,
                 )
 
-        message = f"Đã cập nhật cài đặt: {format_audio_settings(applied)}."
+        summary = format_audio_settings(applied, tts_available=self.settings.tts_enabled)
+        message = f"Đã cập nhật cài đặt: {summary}."
         if panel_bump_minutes is not None:
             message += (
                 " Tự đưa bảng lên: "
