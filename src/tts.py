@@ -30,6 +30,9 @@ TTS_FFMPEG_OPTIONS: dict[str, str] = {
 # Base cap for short clips; longer text gets a scaled timeout (see helper below).
 TTS_PLAYBACK_TIMEOUT = 90.0
 TTS_PLAYBACK_TIMEOUT_MAX = 300.0
+# gTTS defaults to waiting forever, which would stall every later chat line.
+# Bound connection setup and waiting for response data per HTTP request.
+GTTS_REQUEST_TIMEOUT = (5.0, 15.0)
 
 
 def tts_playback_timeout(text: str) -> float:
@@ -78,7 +81,7 @@ def _gtts_synthesize(text: str, dest: Path, *, lang: str) -> None:
     """Write MP3 speech for *text* to *dest* using Google Translate TTS."""
     from gtts import gTTS
 
-    gTTS(text=text, lang=lang).save(str(dest))
+    gTTS(text=text, lang=lang, timeout=GTTS_REQUEST_TIMEOUT).save(str(dest))
 
 
 class TextToSpeech:

@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import discord
+import requests
 
 from src.tts import (
     TTSError,
@@ -287,11 +288,22 @@ class TTSLanguageTests(unittest.TestCase):
 class TextToSpeechDefaultBackendTests(unittest.TestCase):
     """Drive the real default synthesizer entry (gTTS) with a stubbed gTTS class."""
 
+    def test_stalled_gtts_request_has_connect_and_read_timeouts(self) -> None:
+        with patch(
+            "requests.Session.send", side_effect=requests.exceptions.ReadTimeout()
+        ) as send:
+            with self.assertRaises(TTSError):
+                TextToSpeech(lang="vi").synthesize("Xin chào")
+        connect_timeout, read_timeout = send.call_args.kwargs["timeout"]
+        self.assertGreater(connect_timeout, 0)
+        self.assertGreater(read_timeout, 0)
+        self.assertLess(connect_timeout + read_timeout, 30)
+
     def test_default_path_calls_gtts_save(self) -> None:
         saved: list[str] = []
 
         class FakeGTTS:
-            def __init__(self, text: str, lang: str) -> None:
+            def __init__(self, text: str, lang: str, **kwargs: object) -> None:
                 self.text = text
                 self.lang = lang
 
