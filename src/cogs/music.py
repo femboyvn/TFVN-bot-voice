@@ -1647,16 +1647,34 @@ class MusicCog(commands.Cog, name="Music"):
             count = player.shuffle_queue()
         return f"Đã xáo trộn {count} bài đang chờ." if count else "Hàng đợi trống."
 
+    def _queue_edit_error(
+        self,
+        interaction: discord.Interaction,
+        guild_id: int,
+        voice_channel_id: int,
+        expected_queue: tuple[QueuedTrack, ...],
+    ) -> str | None:
+        """Validate the displayed order under the lock before editing by position."""
+        error = self._interaction_access_error(interaction, guild_id, voice_channel_id)
+        if error:
+            return error
+        snapshot = self.ui_snapshot(guild_id)
+        if snapshot is None or snapshot.queued != expected_queue:
+            return "Hàng đợi đã thay đổi. Hãy kiểm tra lại danh sách rồi thử lại."
+        return None
+
     async def ui_remove_queued(
         self,
         interaction: discord.Interaction,
         guild_id: int,
         voice_channel_id: int,
         position: int,
+        *,
+        expected_queue: tuple[QueuedTrack, ...],
     ) -> str:
         async with self._operation_lock(guild_id):
-            error = self._interaction_access_error(
-                interaction, guild_id, voice_channel_id,
+            error = self._queue_edit_error(
+                interaction, guild_id, voice_channel_id, expected_queue,
             )
             if error:
                 return error
@@ -1674,10 +1692,12 @@ class MusicCog(commands.Cog, name="Music"):
         voice_channel_id: int,
         position: int,
         destination: int,
+        *,
+        expected_queue: tuple[QueuedTrack, ...],
     ) -> str:
         async with self._operation_lock(guild_id):
-            error = self._interaction_access_error(
-                interaction, guild_id, voice_channel_id,
+            error = self._queue_edit_error(
+                interaction, guild_id, voice_channel_id, expected_queue,
             )
             if error:
                 return error
@@ -1713,12 +1733,12 @@ class MusicCog(commands.Cog, name="Music"):
         interaction: discord.Interaction,
         guild_id: int,
         voice_channel_id: int,
+        *,
+        expected_queue: tuple[QueuedTrack, ...],
     ) -> str:
         async with self._operation_lock(guild_id):
-            error = self._interaction_access_error(
-                interaction,
-                guild_id,
-                voice_channel_id,
+            error = self._queue_edit_error(
+                interaction, guild_id, voice_channel_id, expected_queue,
             )
             if error:
                 return error

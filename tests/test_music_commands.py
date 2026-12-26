@@ -13,8 +13,13 @@ from discord.ext import commands
 from src.media import MediaBatch, MediaExtractionError, QueuedTrack, SearchResult
 from src.cogs.music import MusicCog
 from src.voice import VoiceConnectionFailed
-from src.music_ui import PANEL_INTERACTION_TOKEN
-from src.player import GuildAudioSettings, JumpResult
+from src.music_ui import (
+    PANEL_INTERACTION_TOKEN,
+    ClearQueueConfirmation,
+    QueueEditModal,
+    QueuePaginatorView,
+)
+from src.player import GuildAudioSettings, JumpResult, PlayerManager
 from src.playlists import PlaybackSession
 from src.soundboard import SoundboardEntry
 
@@ -735,6 +740,53 @@ class StopVsLeaveTests(unittest.IsolatedAsyncioTestCase):
         interaction.channel = self.ctx.channel
         interaction.extras = {}
         return interaction
+
+    async def test_queue_edits_use_the_order_shown_when_the_form_opened(self) -> None:
+        manager = PlayerManager(self.bot, self.media, volume=0.7, idle_timeout=60)
+        self.addAsyncCleanup(manager.remove, 1, disconnect=False)
+        player = await manager.get_or_create(self.ctx.guild)
+        self.players.get.return_value = player
+        self.ctx.author.id = 10
+        resolving = asyncio.Event()
+
+        async def wait_for_stream(track):
+            resolving.set()
+            await asyncio.Event().wait()
+
+        self.media.resolve_queued = wait_for_stream
+        tracks = tuple(QueuedTrack(name, f"https://youtu.be/{name}") for name in "ABCD")
+        await player.enqueue_many(tracks, self.ctx.channel)
+        await asyncio.wait_for(resolving.wait(), 1)
+        await self.cog.music_ui.post_panel(self.ctx.channel, 1, 7)
+        self.addAsyncCleanup(self.cog.music_ui.close)
+        panel = self.cog.music_ui.get(1).view
+        queue = QueuePaginatorView(10, player.snapshot().queued, panel_view=panel)
+        remove = QueueEditModal(queue, "remove")
+        move = QueueEditModal(queue, "move")
+        clear = ClearQueueConfirmation(panel, 10)
+        remove.position._value = move.position._value = "1"
+        move.destination._value = "2"
+        for action in (remove.on_submit, move.on_submit, clear.confirm.callback):
+            with self.subTest(action=action):
+                interaction = self._make_panel_interaction()
+                interaction.response.defer = AsyncMock()
+                interaction.followup.send = AsyncMock()
+                interaction.edit_original_response = AsyncMock()
+                async with self.cog._operation_lock(1):
+                    pending = asyncio.create_task(action(interaction))
+                    await asyncio.sleep(0)
+                    if action == remove.on_submit:
+                        player.remove_queued(1)
+                await pending
+                self.assertEqual(player.snapshot().queued, tracks[2:])
+                self.assertIn("đã thay đổi", interaction.followup.send.await_args.args[0])
+                self.assertEqual(queue.queued, tracks[2:])
+
+        fresh = QueueEditModal(queue, "remove")
+        fresh.position._value = "1"
+        await fresh.on_submit(interaction)
+        self.assertEqual(player.snapshot().queued, tracks[3:])
+        self.assertEqual(queue.queued, tracks[3:])
 
     def test_panel_voice_connection_state_uses_cached_guild(self) -> None:
         self.bot.get_guild = Mock(return_value=self.ctx.guild)

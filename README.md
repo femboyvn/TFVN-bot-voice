@@ -103,6 +103,8 @@ The default prefix is `!tfd `, including the trailing space.
    help menu. `!tfd help` opens the same menu from a text command.
 5. The public panel shows the current track and the next five queued tracks. Search
    results, queue pages, confirmations, and errors are visible only to the requester.
+   If the waiting list changes while you remove, move or clear songs, the bot
+   asks you to review the updated queue before trying again.
 6. **Đọc tên bài** toggles the spoken song-title announcement; the text
    **Đang phát** announcement is still posted when speech is off. **Đọc tin nhắn**
    starts or stops reading the voice channel's text chat without stopping music or

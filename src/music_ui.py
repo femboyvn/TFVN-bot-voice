@@ -18,7 +18,7 @@ from typing import Any, Protocol, Sequence
 import discord
 
 from .help_ui import HelpMenuView, normalize_help_prefix
-from .media import SearchResult, format_duration, parse_jump_timestamp
+from .media import QueuedTrack, SearchResult, format_duration, parse_jump_timestamp
 from .player import GuildAudioSettings, PlaybackState, PlayerSnapshot
 from .soundboard import SoundboardEntry
 from .playlists import SavedPlaylist
@@ -255,6 +255,8 @@ class MusicUIActions(Protocol):
         guild_id: int,
         voice_channel_id: int,
         position: int,
+        *,
+        expected_queue: tuple[QueuedTrack, ...],
     ) -> str: ...
 
     async def ui_move_queued(
@@ -264,6 +266,8 @@ class MusicUIActions(Protocol):
         voice_channel_id: int,
         position: int,
         destination: int,
+        *,
+        expected_queue: tuple[QueuedTrack, ...],
     ) -> str: ...
 
     async def ui_jump(
@@ -275,7 +279,8 @@ class MusicUIActions(Protocol):
     ) -> str: ...
 
     async def ui_clear_queue(
-        self, interaction: discord.Interaction, guild_id: int, voice_channel_id: int
+        self, interaction: discord.Interaction, guild_id: int, voice_channel_id: int,
+        *, expected_queue: tuple[QueuedTrack, ...],
     ) -> str: ...
 
     async def ui_stop(
@@ -817,7 +822,7 @@ class QueuePaginatorView(_RequesterView):
     def __init__(
         self,
         requester_id: int,
-        queued: Sequence[object],
+        queued: Sequence[QueuedTrack],
         *,
         panel_view: MusicPanelView | None = None,
     ) -> None:
@@ -917,9 +922,7 @@ class QueueEditModal(discord.ui.Modal):
     """1-based waiting-track index editor."""
 
     position = discord.ui.TextInput(label="Số thứ tự bài chờ", max_length=4)
-    destination = discord.ui.TextInput(
-        label="Vị trí mới (chỉ khi đổi chỗ)", required=False, max_length=4,
-    )
+    destination = discord.ui.TextInput(label="Vị trí mới", max_length=4)
 
     def __init__(self, queue_view: QueuePaginatorView, action: str) -> None:
         super().__init__(
@@ -927,6 +930,7 @@ class QueueEditModal(discord.ui.Modal):
             timeout=SEARCH_VIEW_TIMEOUT,
         )
         self.queue_view = queue_view
+        self.expected_queue = queue_view.queued
         self.action = action
         if action == "remove":
             self.remove_item(self.destination)
@@ -947,10 +951,12 @@ class QueueEditModal(discord.ui.Modal):
         if self.action == "remove":
             message = await view.actions.ui_remove_queued(
                 interaction, view.guild_id, view.voice_channel_id, position,
+                expected_queue=self.expected_queue,
             )
         else:
             message = await view.actions.ui_move_queued(
                 interaction, view.guild_id, view.voice_channel_id, position, destination,
+                expected_queue=self.expected_queue,
             )
         await self.queue_view._refresh_from_snapshot(interaction)
         await interaction.followup.send(message, ephemeral=True)
@@ -962,6 +968,8 @@ class ClearQueueConfirmation(_RequesterView):
     def __init__(self, panel_view: MusicPanelView, requester_id: int) -> None:
         super().__init__(requester_id, timeout=CLEAR_CONFIRM_TIMEOUT)
         self.panel_view = panel_view
+        snapshot = panel_view.actions.ui_snapshot(panel_view.guild_id)
+        self.expected_queue = snapshot.queued if snapshot is not None else ()
         self._decision_lock = asyncio.Lock()
         self._decided = False
 
@@ -984,7 +992,8 @@ class ClearQueueConfirmation(_RequesterView):
         _disable(self)
         await interaction.response.defer(ephemeral=True)
         message = await view.actions.ui_clear_queue(
-            interaction, view.guild_id, view.voice_channel_id
+            interaction, view.guild_id, view.voice_channel_id,
+            expected_queue=self.expected_queue,
         )
         with contextlib.suppress(discord.HTTPException):
             await interaction.edit_original_response(view=self)
