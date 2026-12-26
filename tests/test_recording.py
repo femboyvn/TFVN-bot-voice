@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import shutil
 import struct
+import subprocess
 import tempfile
 import time
 import unittest
@@ -23,6 +25,7 @@ from src.recording import (
     TrackEntry,
     TrackWriter,
     completion_message,
+    join_mp3_parts,
     start_ffmpeg_encoder,
 )
 from src.soundboard import S3ObjectStore
@@ -91,6 +94,26 @@ class _BrokenEncoder(MemoryEncoder):
 
 
 class TrackWriterTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("ffmpeg"), "FFmpeg is required to decode MP3s")
+    def test_joined_mp3s_keep_the_sample_count_across_uneven_chunks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            parts = []
+            frames = (24, 25, 25, 1)
+            for i, count in enumerate(frames):
+                path = folder / f"part-{i}.mp3"
+                encoder = start_ffmpeg_encoder(path, "128k")
+                encoder.write(_tone(1000) * count)
+                encoder.close()
+                parts.append(path)
+            dest = folder / "tts.mp3"
+            join_mp3_parts(parts, dest)
+            decoded = subprocess.check_output(
+                ["ffmpeg", "-v", "error", "-i", str(dest), "-f", "s16le", "pipe:1"],
+                timeout=10,
+            )
+            self.assertEqual(len(decoded), sum(frames) * MONO_FRAME_BYTES)
+
     def test_index_five_is_preceded_by_silence(self) -> None:
         encoders: list[MemoryEncoder] = []
         with tempfile.TemporaryDirectory() as tmp:

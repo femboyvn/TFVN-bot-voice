@@ -29,7 +29,9 @@ redirect a recording. If Discord rejects the attachment, the bot sends a
 download link when R2 has one or explains how to get the saved file.
 
 The panel shows **Đang lưu** while FFmpeg joins the chunks and the bot delivers
-the ZIP. Music controls remain available.
+the ZIP. Music controls remain available. Multi-chunk tracks are re-encoded at
+their original bitrate to remove padding between chunks. Long calls can take
+time to process.
 
 Pressing **Dừng** is one way to finish. The take also finishes when the bot leaves, is force-disconnected, or the voice channel is deleted, and when it reaches `RECORDING_MAX_MINUTES` (default 120) or `RECORDING_MAX_BYTES` (default 2 GiB). A person leaving the room does not stop the take; later speech from that same account continues on their MP3.
 

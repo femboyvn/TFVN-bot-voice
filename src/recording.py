@@ -124,8 +124,11 @@ class _FFmpegEncoder:
             code = self._process.wait(timeout=60)
         except subprocess.TimeoutExpired:
             self._process.kill()
+            self._process.wait()
             log.warning("Stopped an MP3 encoder that did not exit")
             return
+        finally:
+            self._drain_thread.join(timeout=1)
         if code != 0:
             detail = self._stderr_text()
             log.warning(
@@ -147,6 +150,8 @@ class _FFmpegEncoder:
                 kept = (kept + piece)[-4096:]
         except (OSError, ValueError):
             return
+        finally:
+            stderr.close()
         self._stderr_buf = kept.decode("utf-8", "replace").strip()[-500:]
 
     def _stderr_text(self) -> str:
@@ -204,6 +209,8 @@ def join_mp3_parts(parts: Sequence[Path], dest: Path) -> None:
         os.replace(parts[0], dest)
         return
     list_path = dest.with_name(dest.stem + ".concat.txt")
+    staging = dest.with_suffix(".joining.partial")
+    bitrate = MUSIC_BITRATE if dest.stem == "music" else SPEECH_BITRATE
     lines = []
     for part in parts:
         escaped = part.resolve().as_posix().replace("'", r"'\''")
@@ -223,20 +230,30 @@ def join_mp3_parts(parts: Sequence[Path], dest: Path) -> None:
                 "0",
                 "-i",
                 str(list_path),
-                "-c",
-                "copy",
-                str(dest),
+                # Stream copy retains encoder delay and end padding at
+                # *every* join. Unequal chunk counts then desync the stems.
+                "-af",
+                "asetpts=N/SR/TB",
+                "-c:a",
+                "libmp3lame",
+                "-b:a",
+                bitrate,
+                "-f",
+                "mp3",
+                str(staging),
             ],
             check=False,
-            timeout=120,
+            timeout=600,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
         )
+        if completed.returncode != 0:
+            detail = completed.stderr.decode("utf-8", "replace")[-500:]
+            raise RuntimeError(f"ffmpeg concat failed: {detail}")
+        os.replace(staging, dest)
     finally:
         list_path.unlink(missing_ok=True)
-    if completed.returncode != 0:
-        detail = completed.stderr.decode("utf-8", "replace")[-500:]
-        raise RuntimeError(f"ffmpeg concat failed: {detail}")
+        staging.unlink(missing_ok=True)
     for part in parts:
         part.unlink(missing_ok=True)
 
