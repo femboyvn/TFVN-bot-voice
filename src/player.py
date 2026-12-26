@@ -636,12 +636,17 @@ class GuildPlayer:
                     continue
 
             if jump_request is None:
+                if not await self._wait_for_voice_output(voice_client):
+                    continue
                 # TTS failures never block the queue. Status strings are Vietnamese.
                 await self._announce_now_playing(self.current)
                 if await self._finish_loading_skip():
                     jump_request = None
                     continue
 
+            # A clip or a chat message may have started during the announcement.
+            if not await self._wait_for_voice_output(voice_client):
+                continue
             playback_finished = asyncio.Event()
             try:
                 resolved_track = self._resolved_track
@@ -717,6 +722,19 @@ class GuildPlayer:
                     self._put_waiting(self._current_entry)
                 self._finish_current()
             await self._notify_state_change()
+
+    async def _wait_for_voice_output(self, voice_client: discord.VoiceClient) -> bool:
+        """Let standalone speech or a clip finish before starting a song."""
+        while (
+            not self._skip_requested
+            and self.guild.voice_client is voice_client
+            and voice_client.is_connected()
+        ):
+            if not (voice_client.is_playing() or voice_client.is_paused()):
+                return True
+            await asyncio.sleep(0.1)
+        # The main loop handles a skip, disconnection or replaced voice client.
+        return False
 
     async def _announce_now_playing(self, track: QueuedTrack | Track) -> None:
         """Send text status and speak the same announcement in the voice channel."""

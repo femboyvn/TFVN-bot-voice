@@ -420,6 +420,8 @@ class _ControlledVoiceClient:
         return self.paused
 
     def play(self, source: discord.AudioSource, *, after=None) -> None:
+        if self.playing:
+            raise discord.ClientException("Already playing audio.")
         self.sources.append(source)
         self.callbacks.append(after)
         self._current_callback = after
@@ -569,6 +571,64 @@ class GuildPlayerQueueTests(unittest.IsolatedAsyncioTestCase):
             on_state_change=listener,
         )
         return player, media_service, controlled_voice, idle_callback
+
+    async def test_song_waits_for_standalone_clip_instead_of_losing_the_queue(self) -> None:
+        player, media, voice, _ = self._make_player()
+        self.addAsyncCleanup(player.close, disconnect=False)
+        media.create_audio_source.side_effect = lambda *args, **kwargs: _FakeAudioSource()
+        announced = asyncio.Event()
+        channel = AsyncMock()
+
+        async def start_clip(*args):
+            if not announced.is_set():
+                voice.playing = True
+                announced.set()
+
+        channel.send.side_effect = start_clip
+        await player.enqueue_many(
+            (
+                Track("First", "https://example.test/1"),
+                Track("Second", "https://example.test/2"),
+            ),
+            channel,
+        )
+        await asyncio.wait_for(announced.wait(), timeout=1.0)
+        self.assertIs(player.state, PlaybackState.LOADING)
+        self.assertEqual(player.current.title, "First")
+        self.assertEqual([track.title for track in player.snapshot().queued], ["Second"])
+        self.assertEqual(voice.stop_calls, 0)
+        media.create_audio_source.assert_not_called()
+
+        voice.finish_current()
+        await asyncio.wait_for(voice.play_notifications.get(), timeout=1.0)
+        self.assertEqual(player.current.title, "First")
+        self.assertEqual(channel.send.await_count, 1)
+        voice.finish_current()
+        await asyncio.wait_for(voice.play_notifications.get(), timeout=1.0)
+        self.assertEqual(player.current.title, "Second")
+
+    async def test_stop_while_waiting_for_speech_does_not_cut_it_off(self) -> None:
+        player, media, voice, _ = self._make_player()
+        self.addAsyncCleanup(player.close, disconnect=False)
+        checked = asyncio.Event()
+        channel = AsyncMock()
+        voice.playing = True
+
+        def is_playing():
+            checked.set()
+            return voice.playing
+
+        voice.is_playing = is_playing
+        await player.enqueue(Track("First", "https://example.test/1"), channel)
+        await asyncio.wait_for(checked.wait(), timeout=1.0)
+        channel.send.assert_not_awaited()
+        self.assertTrue(await player.stop_music())
+        async with asyncio.timeout(1):
+            while player.current is not None:
+                await asyncio.sleep(0.01)
+        self.assertTrue(voice.is_playing())
+        self.assertEqual(voice.stop_calls, 0)
+        media.create_audio_source.assert_not_called()
 
     async def test_enqueue_many_snapshot_and_clear_are_waiting_only(self) -> None:
         player, _, _, _ = self._make_player()
