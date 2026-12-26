@@ -474,7 +474,6 @@ class ChunkRecoveryTests(unittest.TestCase):
                 time.sleep(0.01)
             else:
                 self.fail("sealed chunks were not published")
-            take._finalized = True
             take._stop.set()
             take._thread.join(timeout=2)
             self.assertFalse(take._thread.is_alive())

@@ -46,6 +46,7 @@ from ..recording import (
     RecordingError,
     RecordingService,
     SyncResult,
+    Take,
     TakeTap,
     completion_message,
 )
@@ -163,6 +164,7 @@ class MusicCog(commands.Cog, name="Music"):
         self.recording_ui = RecordingPanelManager(self)
         self._recovered_takes: tuple[FinishedTake, ...] = ()
         self._recording_watches: dict[int, asyncio.Task[None]] = {}
+        self._recording_exports: dict[int, asyncio.Task[str]] = {}
         self._recording_announcements: set[asyncio.Task[None]] = set()
         self._operation_locks: dict[int, asyncio.Lock] = {}
         self._join_announce_tasks: set[asyncio.Task[None]] = set()
@@ -906,7 +908,7 @@ class MusicCog(commands.Cog, name="Music"):
                     and isinstance(before_id, int)
                     and take.voice_channel_id == before_id
                 ):
-                    await self._finish_take(guild.id)
+                    self._begin_take_export(guild.id)
                 session = self.sessions.get(guild.id)
                 if (
                     session is not None
@@ -1176,7 +1178,7 @@ class MusicCog(commands.Cog, name="Music"):
 
     async def _stop_after_failed_rejoin(self, guild: discord.Guild) -> None:
         """Retire music and chat reading after a rejoin attempt has given up."""
-        await self._finish_take(guild.id)
+        self._begin_take_export(guild.id)
         await self.players.remove(guild.id, disconnect=False)
         await self.sessions.stop(guild.id)
         with contextlib.suppress(PlaylistError):
@@ -2112,7 +2114,9 @@ class MusicCog(commands.Cog, name="Music"):
     def ui_recording_state(self, guild_id: int) -> RecordingPanelState:
         take = self.recordings.active(guild_id)
         if take is None:
-            return RecordingPanelState(False, 0.0, 0, "")
+            return RecordingPanelState(
+                False, 0.0, 0, "", saving=guild_id in self._recording_exports,
+            )
         return RecordingPanelState(
             True,
             take.elapsed(),
@@ -2144,6 +2148,8 @@ class MusicCog(commands.Cog, name="Music"):
         error = self._interaction_access_error(interaction, guild_id, voice_channel_id)
         if error:
             return error
+        if guild_id in self._recording_exports:
+            return "Bot đang lưu bản ghi trước. Hãy đợi bảng ghi âm cập nhật."
         if self.recordings.active(guild_id) is not None:
             return "Kênh này đang được ghi."
         # Recording may be the first action in this room. Later music, TTS,
@@ -2204,8 +2210,9 @@ class MusicCog(commands.Cog, name="Music"):
                 return "Chưa có bản ghi nào đang chạy."
             if take.voice_channel_id != voice_channel_id:
                 return "Bảng điều khiển này không còn gắn với bản ghi."
-            await self._finish_take(guild_id)
-        return ""
+            export = self._begin_take_export(guild_id)
+        # Discord may cancel the button callback while FFmpeg or R2 is busy.
+        return await asyncio.shield(export) if export is not None else ""
 
     def _schedule_recording_watch(self, guild_id: int) -> None:
         existing = self._recording_watches.get(guild_id)
@@ -2271,7 +2278,8 @@ class MusicCog(commands.Cog, name="Music"):
                     return
                 if take.limit_hit.is_set() or take.elapsed() >= self.recordings.max_seconds:
                     async with self._operation_lock(guild_id):
-                        await self._finish_take(guild_id)
+                        if self.recordings.active(guild_id) is take:
+                            self._begin_take_export(guild_id)
                     return
                 speakers = take.speaker_count
                 now = time.monotonic()
@@ -2287,11 +2295,11 @@ class MusicCog(commands.Cog, name="Music"):
         except asyncio.CancelledError:
             return
 
-    async def _finish_take(self, guild_id: int) -> None:
-        """Finalize the open take, reset the panel, and post the zip or R2 line."""
-        if self.recordings.active(guild_id) is None:
-            await self.recording_ui.refresh(guild_id)
-            return
+    def _begin_take_export(self, guild_id: int) -> asyncio.Task[str] | None:
+        """Detach under the room lock, then save without blocking voice controls."""
+        take = self.recordings.detach(guild_id)
+        if take is None:
+            return None
         guild = self.bot.get_guild(guild_id) if hasattr(self.bot, "get_guild") else None
         voice_client = getattr(guild, "voice_client", None) if guild is not None else None
         if voice_client is not None:
@@ -2304,21 +2312,35 @@ class MusicCog(commands.Cog, name="Music"):
         if watch is not None and watch is not current:
             watch.cancel()
         self._recording_watches.pop(guild_id, None)
+        export = asyncio.create_task(
+            self._export_take(guild, take), name=f"record-export-{guild_id}",
+        )
+        self._recording_exports[guild_id] = export
+        return export
+
+    async def _export_take(self, guild: discord.Guild | None, take: Take) -> str:
+        """Keep the panel in its saving state until the result is delivered."""
+        guild_id = take.guild_id
         try:
-            finished = await asyncio.to_thread(self.recordings.stop, guild_id)
+            await self.recording_ui.refresh(guild_id)
+            finished = await asyncio.to_thread(take.finalize)
+            try:
+                synced = await asyncio.to_thread(self.recordings.sync, finished)
+            except Exception:
+                log.exception("Could not sync recording in guild %s", guild_id)
+                synced = SyncResult(synced=False, error=True, url=None)
+            if not await self._send_take_result(guild, guild_id, finished, synced):
+                return (
+                    "Đã lưu bản ghi nhưng không gửi được vào kênh ban đầu. "
+                    "Hãy liên hệ quản trị viên để lấy bản ghi."
+                )
+            return ""
         except Exception:
             log.exception("Could not finalize recording in guild %s", guild_id)
+            return "Không tạo được tệp bản ghi. Hãy báo cho quản trị viên."
+        finally:
+            self._recording_exports.pop(guild_id, None)
             await self.recording_ui.refresh(guild_id)
-            return
-        await self.recording_ui.refresh(guild_id)
-        if finished is None:
-            return
-        try:
-            synced = await asyncio.to_thread(self.recordings.sync, finished)
-        except Exception:
-            log.exception("Could not sync recording in guild %s", guild_id)
-            synced = SyncResult(synced=False, error=True, url=None)
-        await self._send_take_result(guild, guild_id, finished, synced)
 
     async def _publish_recovered_recordings(self) -> None:
         """Post takes that were assembled from chunks after a crash."""
@@ -2416,8 +2438,9 @@ class MusicCog(commands.Cog, name="Music"):
     async def close(self) -> None:
         for guild_id in self.recordings.active_ids():
             async with self._operation_lock(guild_id):
-                with contextlib.suppress(Exception):
-                    await self._finish_take(guild_id)
+                self._begin_take_export(guild_id)
+        if self._recording_exports:
+            await asyncio.gather(*self._recording_exports.values(), return_exceptions=True)
         for task in list(self._recording_announcements):
             task.cancel()
         if self._recording_announcements:
@@ -2633,7 +2656,7 @@ class MusicCog(commands.Cog, name="Music"):
         force: bool = False,
     ) -> tuple[bool, bool, bool]:
         """Stop music and chat reading, then leave the captured voice client."""
-        await self._finish_take(guild.id)
+        self._begin_take_export(guild.id)
         voice_client = guild.voice_client
         had_player = await self.players.remove(guild.id, disconnect=False)
         had_session = await self.sessions.stop(guild.id)

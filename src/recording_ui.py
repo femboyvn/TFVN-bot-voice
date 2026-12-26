@@ -11,7 +11,7 @@ import asyncio
 import contextlib
 import logging
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Protocol
 
 import discord
@@ -65,6 +65,7 @@ class RecordingPanelState:
     elapsed_seconds: float
     speaker_count: int
     voice_channel_name: str
+    saving: bool = False
 
 
 @dataclass
@@ -93,7 +94,10 @@ def due_for_refresh(
 
 def build_recording_embed(state: RecordingPanelState) -> discord.Embed:
     """Public card for the recording panel."""
-    if state.recording:
+    if state.saving:
+        description = "Đã dừng ghi âm. Đang lưu bản ghi và chuẩn bị tệp ZIP."
+        color = discord.Color.gold()
+    elif state.recording:
         name = discord.utils.escape_markdown(state.voice_channel_name or "kênh thoại")
         description = (
             f"Đang ghi **{name}**.\n"
@@ -134,8 +138,8 @@ class RecordingPanelView(discord.ui.View):
         self.sync(state)
 
     def sync(self, state: RecordingPanelState) -> None:
-        self.start_recording.disabled = state.recording
-        self.stop_recording.disabled = not state.recording
+        self.start_recording.disabled = state.recording or state.saving
+        self.stop_recording.disabled = not state.recording or state.saving
 
     async def _current(self, interaction: discord.Interaction) -> bool:
         if self._registered:
@@ -222,12 +226,7 @@ class RecordingPanelManager:
         lock = self._locks.setdefault(guild_id, asyncio.Lock())
         async with lock:
             state = self.actions.ui_recording_state(guild_id)
-            state = RecordingPanelState(
-                state.recording,
-                state.elapsed_seconds,
-                state.speaker_count,
-                voice_channel_name,
-            )
+            state = replace(state, voice_channel_name=voice_channel_name)
             current = self._records.get(guild_id)
             if current is not None and current.voice_channel_id == voice_channel_id:
                 current.voice_channel_name = voice_channel_name
@@ -281,12 +280,7 @@ class RecordingPanelManager:
             return
         state = self.actions.ui_recording_state(guild_id)
         if not state.voice_channel_name:
-            state = RecordingPanelState(
-                state.recording,
-                state.elapsed_seconds,
-                state.speaker_count,
-                record.voice_channel_name,
-            )
+            state = replace(state, voice_channel_name=record.voice_channel_name)
         record.view.sync(state)
         try:
             await record.message.edit(

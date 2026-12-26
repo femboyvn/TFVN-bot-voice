@@ -28,6 +28,9 @@ channel where someone pressed **Bắt đầu**. Opening the panel elsewhere cann
 redirect a recording. If Discord rejects the attachment, the bot sends a
 download link when R2 has one or explains how to get the saved file.
 
+The panel shows **Đang lưu** while FFmpeg joins the chunks and the bot delivers
+the ZIP. Music controls remain available.
+
 Pressing **Dừng** is one way to finish. The take also finishes when the bot leaves, is force-disconnected, or the voice channel is deleted, and when it reaches `RECORDING_MAX_MINUTES` (default 120) or `RECORDING_MAX_BYTES` (default 2 GiB). A person leaving the room does not stop the take; later speech from that same account continues on their MP3.
 
 Files are written under `RECORDING_DATA_DIR` (local default `data/recordings`, Compose volume `/data/recordings`). Do not point this at the read-only container root or `/tmp`. Each stem is sealed into a finished MP3 chunk about every 15 seconds, and a checkpoint records those chunks. If the bot stops mid-take, the open chunk is lost and the sealed chunks stay on disk. The next startup joins them into a zip, posts a recovery note in the saved text channel, and says the unfinished tail may be missing. Finished sessions are deleted after `RECORDING_RETENTION_DAYS` (default 7). When the existing R2 settings are present, the zip is uploaded under `RECORDING_R2_PREFIX` (default `recordings`) and the channel is told that sync succeeded. A failed upload keeps the local zip. If the zip is too large for Discord and the upload worked, the message includes a 24-hour download link.

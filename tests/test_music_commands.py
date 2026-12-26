@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
@@ -22,7 +23,7 @@ from src.music_ui import (
 )
 from src.player import GuildAudioSettings, JumpResult, PlayerManager
 from src.playlists import PlaybackSession
-from src.recording import RecordingService, SyncResult
+from src.recording import RecordingService, SyncResult, _write_take_zip
 from src.soundboard import SoundboardEntry
 from tests.test_recording import MemoryEncoder
 
@@ -2110,6 +2111,17 @@ class RecordingCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(delivered)
         self.channel.send.assert_awaited_once()
 
+    async def test_missing_recording_channel_reports_where_the_zip_went(self) -> None:
+        await self.cog.ui_start_recording(self.interaction, 1, 7)
+        self.bot.get_channel.return_value = None
+        self.bot.fetch_channel = AsyncMock(
+            side_effect=discord.NotFound(Mock(status=404, reason="Not Found"), "Deleted"),
+        )
+        result = await self.cog.ui_stop_recording(self.interaction, 1, 7)
+        self.assertIn("Đã lưu", result)
+        self.assertIn("kênh ban đầu", result)
+        self.channel.send.assert_not_awaited()
+
     async def test_disconnected_panel_does_not_prevent_saving(self) -> None:
         panel = await self.cog.recording_ui.post_panel(
             self.channel, 1, 7, voice_channel_name=self.voice.name,
@@ -2218,6 +2230,39 @@ class RecordingCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.cog.recordings.active(1))
         self.client.listen.assert_not_called()
 
+    async def test_slow_export_releases_controls_and_survives_a_cancelled_button(self) -> None:
+        await self.cog.recording_ui.post_panel(
+            self.channel, 1, 7, voice_channel_name=self.voice.name,
+        )
+        await self.cog.ui_start_recording(self.interaction, 1, 7)
+        saving = asyncio.Event()
+        release = threading.Event()
+
+        def slow_zip(*args) -> None:
+            self.bot.loop.call_soon_threadsafe(saving.set)
+            if not release.wait(timeout=3):
+                raise TimeoutError
+            _write_take_zip(*args)
+
+        with patch("src.recording._write_take_zip", side_effect=slow_zip):
+            button = asyncio.create_task(self.cog.ui_stop_recording(self.interaction, 1, 7))
+            try:
+                await asyncio.wait_for(saving.wait(), timeout=1)
+                self.client.stop_listening.assert_called_once_with()
+                self.assertIsNone(self.players.get(1).frame_tap)
+                self.assertFalse(self.cog._operation_lock(1).locked())
+                panel = self.cog.recording_ui.get(1)
+                self.assertTrue(panel.view.start_recording.disabled)
+                self.assertTrue(panel.view.stop_recording.disabled)
+                self.assertIn("Đang lưu", panel.message.edit.await_args.kwargs["embed"].description)
+                self.assertIn("đang lưu", await self.cog.ui_start_recording(self.interaction, 1, 7))
+                button.cancel()
+            finally:
+                release.set()
+                await asyncio.gather(button, return_exceptions=True)
+                await self.cog.close()
+        self.assertIn("file", self.channel.send.await_args.kwargs)
+
     async def test_attachment_rejection_falls_back_to_the_saved_take_link(self) -> None:
         url = "https://example.test/saved-take.zip"
         self.cog.recordings.sync = Mock(return_value=SyncResult(True, False, url))
@@ -2234,6 +2279,18 @@ class RecordingCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("file", fallback.kwargs)
         self.assertIn(url, fallback.args[0])
         self.assertEqual(fallback.kwargs["allowed_mentions"].to_dict(), {"parse": []})
+
+    async def test_stop_reports_when_finalizing_the_zip_fails(self) -> None:
+        await self.cog.ui_start_recording(self.interaction, 1, 7)
+        with (
+            patch("src.recording._write_take_zip", side_effect=OSError("full")),
+            self.assertLogs("src.cogs.music", level="ERROR"),
+        ):
+            result = await self.cog.ui_stop_recording(self.interaction, 1, 7)
+        self.assertIn("Không", result)
+        self.assertIn("bản ghi", result)
+        self.assertIsNone(self.cog.recordings.active(1))
+        self.assertIsNone(self.players.get(1).frame_tap)
 
 
 if __name__ == "__main__":

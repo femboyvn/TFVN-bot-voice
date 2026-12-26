@@ -599,7 +599,7 @@ class Take:
         self._write_lock = threading.Lock()
         self._state_lock = threading.Lock()
         self._stop = threading.Event()
-        self._finalized = False
+        self._end_index: int | None = None
         self._dropped = 0
         self._drop_logged = False
         self._thread = threading.Thread(
@@ -638,7 +638,7 @@ class Take:
         *,
         index: int | None = None,
     ) -> None:
-        if kind not in self.tracks or self._finalized:
+        if kind not in self.tracks or self._stop.is_set():
             return
         self._put(("bot", kind, self._index(index), pcm))
 
@@ -650,24 +650,32 @@ class Take:
         *,
         index: int | None = None,
     ) -> None:
-        if self._finalized:
+        if self._stop.is_set():
             return
         self._put(("speaker", user_id, name, self._index(index), pcm))
 
-    def finalize(self) -> FinishedTake:
-        """Stop the writer, pad every stem to the same length, and zip them."""
-        self._finalized = True
+    def stop_capture(self) -> None:
+        """Freeze the take clock and let the writer drain without blocking Discord."""
+        if self._end_index is not None:
+            return
+        self._end_index = self.frame_index()
         self._stop.set()
         try:
-            self._queue.put(None, timeout=5)
+            self._queue.put_nowait(None)
         except queue.Full:
-            log.warning("Recording queue stayed full while stopping guild %s", self.guild_id)
+            # A busy writer already wakes up and exits when the queue empties.
+            pass
+
+    def finalize(self) -> FinishedTake:
+        """Stop the writer, pad every stem to the same length, and zip them."""
+        self.stop_capture()
         self._thread.join(timeout=15)
-        acquired = self._write_lock.acquire(timeout=5)
-        try:
+        if self._thread.is_alive():
+            raise RecordingError("Chưa ghi xong âm thanh. Các đoạn đã lưu vẫn còn trên máy.")
+        with self._write_lock:
             writers = (*self.tracks.values(), *self.speakers.values())
             end_index = max(
-                self.frame_index(),
+                self._end_index or 0,
                 1,
                 *(writer.next_index for writer in writers),
             )
@@ -682,9 +690,6 @@ class Take:
             self._write_manifest(entries, duration_seconds=duration)
             zip_path = self.directory / "take.zip"
             _write_take_zip(zip_path, entries)
-        finally:
-            if acquired:
-                self._write_lock.release()
         return FinishedTake(
             guild_id=self.guild_id,
             session_id=self.session_id,
@@ -697,12 +702,7 @@ class Take:
 
     def discard(self) -> None:
         """Drop an unfinished take, including its directory."""
-        self._finalized = True
-        self._stop.set()
-        try:
-            self._queue.put(None, timeout=2)
-        except queue.Full:
-            pass
+        self.stop_capture()
         self._thread.join(timeout=5)
         with self._write_lock:
             for writer in (*self.tracks.values(), *self.speakers.values()):
@@ -1392,9 +1392,16 @@ class RecordingService:
             self._takes[guild_id] = take
         return take
 
-    def stop(self, guild_id: int) -> FinishedTake | None:
+    def detach(self, guild_id: int) -> Take | None:
+        """Stop capture now so slow encoding and upload can run independently."""
         with self._lock:
             take = self._takes.pop(guild_id, None)
+        if take is not None:
+            take.stop_capture()
+        return take
+
+    def stop(self, guild_id: int) -> FinishedTake | None:
+        take = self.detach(guild_id)
         if take is None:
             return None
         return take.finalize()
