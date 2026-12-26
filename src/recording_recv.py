@@ -138,18 +138,26 @@ def build_recording_sink(
     class _RecordingSink(voice_recv.AudioSink):
         def __init__(self) -> None:
             super().__init__()
-            self._decoder: OpusDecoder | None = None
+            self._decoders: dict[int, tuple[int | None, OpusDecoder]] = {}
 
         def wants_opus(self) -> bool:
             return True
 
         def write(self, user: object, data: object) -> None:
-            decoder = self._decoder
-            if decoder is None:
+            if not speaker_is_recordable(user) or not packet_is_audio(data):
+                return
+            # Opus carries audio history between packets. Isolate each speaker
+            # and reset their history on reconnect, even on the same MP3 stem.
+            user_id = getattr(user, "id")
+            ssrc = getattr(getattr(data, "packet", None), "ssrc", None)
+            previous = self._decoders.get(user_id)
+            if previous is None or previous[0] != ssrc:
                 decoder = _new_decoder()
                 if decoder is None:
                     return
-                self._decoder = decoder
+                self._decoders[user_id] = (ssrc, decoder)
+            else:
+                decoder = previous[1]
             try:
                 consume_voice_frame(
                     take,
@@ -162,7 +170,7 @@ def build_recording_sink(
                 log.exception("Could not record a voice packet in guild %s", take.guild_id)
 
         def cleanup(self) -> None:
-            return None
+            self._decoders.clear()
 
     return _RecordingSink()
 
