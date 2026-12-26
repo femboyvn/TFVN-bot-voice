@@ -177,8 +177,8 @@ that channel instead.
 
 ### Saved playlists
 
-Click **My Playlist** on the music panel, or run `!tfd playlist` and click
-**Danh sách của tôi** to open a private picker. Each member has their own library
+Use `/playlist` or click **Danh sách phát** on the music panel to open a private
+picker. With `!tfd playlist`, click **Danh sách của tôi**. Each member has their own library
 in each Discord server. Only that member can browse, edit, delete, or load it.
 **Máy chủ** (or `!tfd playlist server list`) switches to shared server playlists.
 Anyone in the room can play or add tracks to a server list; creating, renaming,

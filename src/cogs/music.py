@@ -272,12 +272,19 @@ class MusicCog(commands.Cog, name="Music"):
             f"`{ctx.prefix}leave` để thoát."
         )
 
-    @commands.hybrid_command(name="playlist")
+    @commands.hybrid_command(
+        name="playlist",
+        description="Xem, chỉnh sửa hoặc phát danh sách cá nhân và danh sách chung của máy chủ.",
+    )
+    @discord.app_commands.describe(
+        arguments='Để trống để mở thư viện hoặc nhập lệnh, ví dụ play "Nhạc tối" hay server list.',
+    )
     @commands.guild_only()
     async def playlist(
         self, ctx: commands.Context[Any], *, arguments: str = "",
     ) -> None:
         """Manage personal or server playlists; quote names containing spaces."""
+        await ctx.defer(ephemeral=True)
         try:
             args = shlex.split(arguments)
         except ValueError:
@@ -292,12 +299,17 @@ class MusicCog(commands.Cog, name="Music"):
             if action in {"list", "show"}:
                 if action == "show" and not args:
                     raise PlaylistError("Hãy nhập tên danh sách cần xem.")
-                from ..playlist_ui import PlaylistLauncher
+                from ..playlist_ui import PlaylistLauncher, open_playlist_picker
 
+                ref = " ".join(args) if action == "show" else ""
+                if ctx.interaction is not None:
+                    await open_playlist_picker(
+                        self, ctx.interaction, ctx.guild.id, ref=ref, owner_id=owner_id,
+                    )
+                    return
                 view = PlaylistLauncher(
                     self, ctx.guild.id, ctx.author.id,
-                    ref=" ".join(args) if action == "show" else "",
-                    server=server,
+                    ref=ref, server=server,
                 )
                 view.message = await ctx.send(
                     "Bấm để mở danh sách chung của máy chủ." if server
@@ -343,7 +355,11 @@ class MusicCog(commands.Cog, name="Music"):
                     )
         except (PlaylistError, MediaExtractionError) as exc:
             message = str(exc)
-        await ctx.send(message, allowed_mentions=discord.AllowedMentions.none())
+        await ctx.send(
+            message,
+            allowed_mentions=discord.AllowedMentions.none(),
+            ephemeral=ctx.interaction is not None,
+        )
 
     @staticmethod
     def _is_administrator(user: object) -> bool:

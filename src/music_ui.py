@@ -1551,7 +1551,7 @@ class MusicPanelView(discord.ui.View):
         )
         view.message = message
 
-    @discord.ui.button(label="My Playlist", emoji="🎵", row=3)
+    @discord.ui.button(label="Danh sách phát", emoji="🎵", row=3)
     async def open_playlists(
         self, interaction: discord.Interaction, button: discord.ui.Button,
     ) -> None:

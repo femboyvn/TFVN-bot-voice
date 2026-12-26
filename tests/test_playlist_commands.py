@@ -41,6 +41,8 @@ class PlaylistCommandTests(unittest.IsolatedAsyncioTestCase):
             self.players, self.sessions, Mock(), self.store,
         )
         self.ctx = MagicMock()
+        self.ctx.interaction = None
+        self.ctx.defer = AsyncMock()
         self.ctx.guild.id = 1
         self.ctx.author.id = 10
         self.ctx.author.voice.channel = Mock(spec=discord.VoiceChannel)
@@ -165,6 +167,33 @@ class PlaylistCommandTests(unittest.IsolatedAsyncioTestCase):
         view = self.ctx.send.await_args.kwargs["view"]
         self.assertEqual(view.requester_id, 10)
         self.assertEqual(view.guild_id, 1)
+
+    async def test_slash_playlist_opens_private_picker_directly(self) -> None:
+        saved = await self.store.create(1, 10, "Hidden name")
+        self.ctx.interaction = self.interaction()
+
+        await self.cog.playlist.callback(
+            self.cog, self.ctx, arguments='show "Hidden name"',
+        )
+
+        self.ctx.defer.assert_awaited_once_with(ephemeral=True)
+        self.ctx.send.assert_not_awaited()
+        sent = self.ctx.interaction.followup.send.await_args.kwargs
+        self.assertTrue(sent["ephemeral"])
+        self.assertEqual(sent["view"].selected_id, saved.id)
+        self.assertIn("Hidden name", sent["embed"].description)
+
+    async def test_slash_playlist_defers_before_voice_connection(self) -> None:
+        self.ctx.interaction = self.interaction()
+        await self.store.create(1, 10, "Road", (QueuedTrack("A", "https://youtu.be/a"),))
+
+        async def connect(ctx, settings):
+            ctx.defer.assert_awaited_once_with(ephemeral=True)
+            return ctx.voice_client
+
+        with patch("src.cogs.music.get_or_connect_voice_client", new=connect):
+            self.assertIn("1 bài", await self.run_command("play Road"))
+        self.assertTrue(self.ctx.send.await_args.kwargs["ephemeral"])
 
     async def test_ui_play_rechecks_panel_after_waiting_for_guild_lock(self) -> None:
         saved = await self.store.create(1, 10, "List", (QueuedTrack("A", "https://youtu.be/a"),))

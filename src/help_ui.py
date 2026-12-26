@@ -216,8 +216,9 @@ def _build_panel(prefix: str) -> discord.Embed:
     embed.add_field(
         name="Danh sách phát",
         value=(
-            "**My Playlist** — thư viện riêng của bạn, hoặc bấm **Máy chủ** để "
-            "xem danh sách chung. Tạo/xóa danh sách chung cần quyền Quản lý máy chủ. "
+            "**Danh sách phát** mở thư viện riêng của bạn. Bấm **Máy chủ** để "
+            "xem danh sách chung. Tạo, đổi tên, xóa danh sách chung hoặc lưu hàng đợi "
+            "vào thư viện chung cần quyền Quản lý máy chủ. "
             "**Phát** thêm vào cuối hàng đợi. Danh sách vẫn còn sau khi bot khởi động lại."
         ),
         inline=False,
@@ -409,7 +410,7 @@ _COMMAND_DETAILS: dict[str, str] = {
         "bắt đầu ghi."
     ),
     "playlist": (
-        "Không có tham số: mở nút vào thư viện riêng.\n"
+        "Dùng `/playlist` để mở ngay thư viện riêng.\n"
         '`playlist create "Nhạc tối"` — tạo danh sách.\n'
         '`playlist add "Nhạc tối" <URL hoặc từ khóa>` — thêm bài; '
         "từ khóa lấy kết quả đầu tiên, nút **Thêm bài** cho chọn 5 kết quả.\n"
@@ -421,10 +422,9 @@ _COMMAND_DETAILS: dict[str, str] = {
         '`playlist move "Nhạc tối" 3 1` — chuyển bài 3 lên vị trí 1.\n'
         '`playlist delete "Nhạc tối"` — xóa danh sách.\n'
         '`playlist server list` — danh sách chung của máy chủ; '
-        "tạo/xóa chung cần quyền Quản lý máy chủ.\n"
-        "Thêm tiền tố bot trước các ví dụ. Chỉ chủ danh sách truy cập được; "
-        "phát và lưu hàng đợi yêu cầu ở cùng phòng thoại với bot. "
-        "Mỗi lần nhập URL playlist ngoài xét tối đa 25 bài."
+        "tạo, đổi tên, xóa hoặc lưu hàng đợi cần quyền Quản lý máy chủ.\n"
+        "Thêm tiền tố bot trước các ví dụ. Vào cùng phòng với bot để phát hoặc "
+        "lưu hàng đợi. Mỗi lần nhập URL playlist ngoài xét tối đa 25 bài."
     ),
     "music": (
         "Dùng `/music` để nhận liên kết riêng đến bảng chung. Mở bảng mới sẽ tắt bảng cũ. "

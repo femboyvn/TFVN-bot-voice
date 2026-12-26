@@ -279,7 +279,7 @@ class EmbedAndViewTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(view.open_soundboard.label, "Bảng âm thanh")
         self.assertEqual(view.show_help.label, "Trợ giúp")
         self.assertFalse(view.show_help.disabled)
-        self.assertEqual(view.open_playlists.label, "My Playlist")
+        self.assertEqual(view.open_playlists.label, "Danh sách phát")
         self.assertFalse(view.open_playlists.disabled)
 
     async def test_playlist_button_opens_requester_library(self) -> None:
