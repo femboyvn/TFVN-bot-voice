@@ -12,7 +12,7 @@ import logging
 import os
 import tempfile
 from collections.abc import Callable
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
 
 import discord
@@ -193,6 +193,41 @@ class TextToSpeech:
         _gtts_synthesize(text, dest, lang=self.lang)
 
 
+def _discard_speech(source: discord.AudioSource, path: Path) -> None:
+    with contextlib.suppress(Exception):
+        source.cleanup()
+    with contextlib.suppress(OSError):
+        path.unlink(missing_ok=True)
+
+
+def _discard_late_speech(
+    work: asyncio.Future[tuple[discord.AudioSource, Path]],
+) -> None:
+    if work.cancelled() or work.exception() is not None:
+        return
+    source, path = work.result()
+    try:
+        work.get_loop().run_in_executor(None, _discard_speech, source, path)
+    except RuntimeError:
+        # The executor may already be shutting down with the bot.
+        _discard_speech(source, path)
+
+
+async def prepare_speech_source(
+    tts: TextToSpeech, text: str, *, volume: float
+) -> tuple[discord.AudioSource, Path]:
+    """Keep ownership of a late FFmpeg source if its reader leaves mid-request."""
+    work = asyncio.get_running_loop().run_in_executor(
+        None, partial(tts.create_audio_source, text, volume=volume)
+    )
+    try:
+        return await asyncio.shield(work)
+    except asyncio.CancelledError:
+        # Cancelling the waiter cannot stop a running synthesis thread.
+        work.add_done_callback(_discard_late_speech)
+        raise
+
+
 async def play_tts_on_voice_client(
     bot: discord.Client,
     voice_client: discord.VoiceClient,
@@ -220,11 +255,7 @@ async def play_tts_on_voice_client(
 
     audio_path: Path | None = None
     try:
-        source, audio_path = await asyncio.to_thread(
-            tts.create_audio_source,
-            text,
-            volume=volume,
-        )
+        source, audio_path = await prepare_speech_source(tts, text, volume=volume)
     except TTSError as exc:
         log.warning("TTS synthesis skipped: %s", exc)
         return False

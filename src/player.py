@@ -26,6 +26,7 @@ from .tts import (
     normalize_tts_language,
     now_playing_speech,
     play_tts_on_voice_client,
+    prepare_speech_source,
     tts_playback_timeout,
 )
 from .voice import disconnect_guild_voice_client, stop_playback
@@ -889,8 +890,8 @@ class GuildPlayer:
 
         audio_path: Path | None = None
         try:
-            source, audio_path = await asyncio.to_thread(
-                self.tts.create_audio_source,
+            source, audio_path = await prepare_speech_source(
+                self.tts,
                 text,
                 volume=getattr(self, "tts_volume", self.volume),
             )

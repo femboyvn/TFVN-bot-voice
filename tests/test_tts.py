@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -48,6 +50,38 @@ class NowPlayingSpeechTests(unittest.TestCase):
 
 
 class SpeechPlaybackTests(unittest.IsolatedAsyncioTestCase):
+    async def test_cancel_while_synthesizing_discards_late_audio(self) -> None:
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        released = threading.Event()
+        cleaned = asyncio.Event()
+        source = Mock(spec=discord.AudioSource)
+        path = Mock(spec=Path)
+        path.unlink.side_effect = lambda **kw: loop.call_soon_threadsafe(cleaned.set)
+
+        def synthesize(text: str, *, volume: float) -> tuple[discord.AudioSource, Path]:
+            loop.call_soon_threadsafe(started.set)
+            released.wait(timeout=3)
+            return source, path
+
+        voice = Mock(spec=discord.VoiceClient)
+        voice.is_connected.return_value = True
+        voice.is_playing.return_value = voice.is_paused.return_value = False
+        task = asyncio.create_task(play_tts_on_voice_client(
+            Mock(), voice, Mock(create_audio_source=synthesize), "Chào", volume=0.7
+        ))
+        try:
+            await asyncio.wait_for(started.wait(), 1)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 1)
+        finally:
+            released.set()
+        await asyncio.wait_for(cleaned.wait(), 1)
+        voice.play.assert_not_called()
+        source.cleanup.assert_called_once_with()
+        path.unlink.assert_called_once_with(missing_ok=True)
+
     async def test_busy_after_synthesis_closes_unused_source_and_removes_file(self) -> None:
         voice = Mock(spec=discord.VoiceClient)
         voice.is_connected.return_value = True
