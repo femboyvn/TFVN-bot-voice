@@ -1270,29 +1270,43 @@ def completion_message(
     closed_chunks: int = 0,
 ) -> str:
     """Vietnamese channel message for a finished take."""
-    names = [track.display_name for track in tracks]
+    names = [
+        discord.utils.escape_markdown(" ".join(track.display_name.split()))
+        for track in tracks
+    ]
+    track_list = "Track: " + ", ".join(names) + "."
     if recovered:
         lines = [
             f"Đã khôi phục bản ghi dở ({format_duration(duration_seconds)}).",
             f"Đã giữ {closed_chunks} đoạn MP3 đã đóng.",
-            "Track: " + ", ".join(names) + ".",
+            track_list,
             "Đoạn cuối chưa đóng có thể bị mất vì bot dừng giữa chừng.",
         ]
     else:
         lines = [
             f"Đã lưu bản ghi ({format_duration(duration_seconds)}).",
-            "Track: " + ", ".join(names) + ".",
+            track_list,
         ]
     if r2_synced:
         lines.append("Đã đồng bộ lên R2.")
     elif r2_error:
         lines.append("Đã lưu trên máy. Chưa đồng bộ lên R2.")
-    if not attached and too_large and presigned_url:
-        lines.append(presigned_url)
-    elif not attached and too_large and not r2_synced:
-        lines.append(
-            "File lớn hơn giới hạn Discord. Bản ghi nằm trên ổ ghi âm của bot."
+    if not attached:
+        if presigned_url:
+            lines.append(f"Liên kết tải có hiệu lực trong 24 giờ: <{presigned_url}>")
+        elif too_large and not r2_synced:
+            lines.append(
+                "File lớn hơn giới hạn Discord. Bản ghi nằm trên ổ ghi âm của bot."
+            )
+        else:
+            lines.append("Không thể đính kèm tệp. Hãy liên hệ quản trị viên để lấy bản ghi.")
+    # Preserve recovery details and the entire signed URL even in a large room.
+    if len("\n".join(lines)) > 2000:
+        lines[lines.index(track_list)] = (
+            f"Có {len(tracks)} tệp âm thanh. Xem danh sách trong `manifest.json`."
         )
+        if not attached and presigned_url and len("\n".join(lines)) > 2000:
+            lines[-1] = "Liên kết quá dài. Hãy liên hệ quản trị viên để lấy bản ghi."
     return "\n".join(lines)
 
 

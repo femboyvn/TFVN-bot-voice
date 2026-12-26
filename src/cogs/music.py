@@ -2327,48 +2327,56 @@ class MusicCog(commands.Cog, name="Music"):
         self,
         guild: discord.Guild | None,
         guild_id: int,
-        finished: object,
-        synced: object,
-    ) -> None:
-        if not isinstance(finished, FinishedTake) or not isinstance(synced, SyncResult):
-            return
+        finished: FinishedTake,
+        synced: SyncResult,
+    ) -> bool:
         destination = self.recording_ui.destination(guild_id)
         if destination is None and isinstance(finished.text_channel_id, int):
             destination = await self._recording_channel(finished.text_channel_id)
         if destination is None:
-            return
+            return False
         limit = 25 * 1024 * 1024
         raw_limit = getattr(guild, "filesize_limit", None) if guild is not None else None
         if isinstance(raw_limit, int) and not isinstance(raw_limit, bool) and raw_limit > 0:
             limit = raw_limit
         try:
-            size = finished.zip_path.stat().st_size
+            too_large = finished.zip_path.stat().st_size > limit
         except OSError:
-            size = limit + 1
-        attached = size <= limit
-        too_large = not attached
-        text = completion_message(
-            finished.tracks,
-            finished.duration_seconds,
-            r2_synced=synced.synced,
-            r2_error=synced.error,
-            presigned_url=synced.url if too_large else None,
-            attached=attached,
-            too_large=too_large,
-            recovered=finished.recovered,
-            closed_chunks=finished.closed_chunks,
-        )
-        file = discord.File(finished.zip_path, filename="take.zip") if attached else None
-        try:
-            if file is None:
-                await destination.send(text)
-            else:
-                await destination.send(text, file=file)
-        except (discord.HTTPException, OSError):
-            log.exception("Could not post the recording result in guild %s", guild_id)
-            return
+            too_large = False
+
+        def summary(*, attached: bool) -> str:
+            return completion_message(
+                finished.tracks,
+                finished.duration_seconds,
+                r2_synced=synced.synced,
+                r2_error=synced.error,
+                presigned_url=synced.url,
+                attached=attached,
+                too_large=too_large,
+                recovered=finished.recovered,
+                closed_chunks=finished.closed_chunks,
+            )
+
+        mentions = discord.AllowedMentions.none()
+        attached = False
+        if not too_large:
+            try:
+                with contextlib.closing(discord.File(finished.zip_path)) as file:
+                    await destination.send(
+                        summary(attached=True), file=file, allowed_mentions=mentions,
+                    )
+                attached = True
+            except (discord.HTTPException, OSError):
+                log.warning("Could not attach recording in guild %s", guild_id)
+        if not attached:
+            try:
+                await destination.send(summary(attached=False), allowed_mentions=mentions)
+            except (discord.HTTPException, OSError):
+                log.exception("Could not post the recording result in guild %s", guild_id)
+                return False
         if finished.recovered:
             await asyncio.to_thread(self.recordings.mark_reported, finished)
+        return True
 
     async def _recording_channel(
         self,

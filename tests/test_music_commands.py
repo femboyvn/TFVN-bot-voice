@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
@@ -21,7 +22,9 @@ from src.music_ui import (
 )
 from src.player import GuildAudioSettings, JumpResult, PlayerManager
 from src.playlists import PlaybackSession
+from src.recording import RecordingService, SyncResult
 from src.soundboard import SoundboardEntry
+from tests.test_recording import MemoryEncoder
 
 
 class StopVsLeaveTests(unittest.IsolatedAsyncioTestCase):
@@ -2017,6 +2020,58 @@ class StopVsLeaveTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertIn("thay thế", result)
         self.soundboard.remove_sound.assert_not_awaited()
+
+
+class RecordingCommandTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.bot = Mock()
+        self.bot.loop = asyncio.get_running_loop()
+        self.channel = Mock(spec=discord.TextChannel)
+        self.channel.id = 8
+        self.channel.send = AsyncMock()
+        self.guild = Mock(id=1)
+        self.voice = Mock(id=7)
+        self.voice.name = "Phòng nhạc"
+        self.client = self.guild.voice_client = Mock(channel=self.voice)
+        self.client.is_connected.return_value = True
+        self.client.is_playing.return_value = False
+        self.client.is_paused.return_value = False
+        self.client.disconnect = AsyncMock()
+        self.bot.get_guild.return_value = self.guild
+        self.bot.get_channel.return_value = self.channel
+        self.interaction = Mock(guild=self.guild, channel=self.channel, extras={})
+        self.interaction.user.id = 15
+        self.interaction.user.voice.channel = self.voice
+        self.players = PlayerManager(
+            self.bot, Mock(), volume=0.7, idle_timeout=10, tts_enabled=False,
+        )
+        self.addAsyncCleanup(self.players.close_all)
+        self.cog = MusicCog(
+            self.bot, Mock(tts_enabled=False), Mock(), self.players, Mock(), Mock(), Mock(),
+        )
+        self.cog.recordings = RecordingService(
+            Mock(recording_data_dir=tmp.name), encoder_factory=MemoryEncoder,
+        )
+        self.addAsyncCleanup(self.cog.close)
+
+    async def test_attachment_rejection_falls_back_to_the_saved_take_link(self) -> None:
+        url = "https://example.test/saved-take.zip"
+        self.cog.recordings.sync = Mock(return_value=SyncResult(True, False, url))
+        self.channel.send.side_effect = [
+            discord.HTTPException(Mock(status=413, reason="Too large"), "Too large"),
+            Mock(),
+        ]
+        await self.cog.ui_start_recording(self.interaction, 1, 7)
+        await self.cog.ui_stop_recording(self.interaction, 1, 7)
+
+        self.assertEqual(self.channel.send.await_count, 2)
+        upload, fallback = self.channel.send.await_args_list
+        self.assertTrue(upload.kwargs["file"].fp.closed)
+        self.assertNotIn("file", fallback.kwargs)
+        self.assertIn(url, fallback.args[0])
+        self.assertEqual(fallback.kwargs["allowed_mentions"].to_dict(), {"parse": []})
 
 
 if __name__ == "__main__":

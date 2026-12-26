@@ -366,6 +366,31 @@ class SyncAndRetentionTests(unittest.TestCase):
         self.assertIn("Đã đồng bộ lên R2.", text)
         self.assertIn("https://example.test/take.zip", text)
 
+    def test_large_recording_summary_preserves_the_download_link(self) -> None:
+        url = "https://example.test/recording.zip?signature=" + "x" * 1610
+        text = completion_message(
+            tuple(
+                TrackEntry("speaker", f"user-{i}.mp3", i, f"User {i} " + "*" * 24)
+                for i in range(100)
+            ),
+            600, r2_synced=True, r2_error=False, presigned_url=url,
+            attached=False, too_large=True, recovered=True, closed_chunks=40,
+        )
+        self.assertLessEqual(len(text), 2000)
+        self.assertIn("100", text)
+        self.assertIn("40 đoạn", text)
+        self.assertIn(url, text)
+
+    def test_oversized_download_link_is_never_truncated(self) -> None:
+        text = completion_message(
+            (), 90, r2_synced=True, r2_error=False,
+            presigned_url="https://example.test/" + "x" * 2000,
+            attached=False, too_large=True,
+        )
+        self.assertLessEqual(len(text), 2000)
+        self.assertNotIn("https://", text)
+        self.assertIn("quản trị viên", text)
+
     def test_recovered_message_names_closed_chunks(self) -> None:
         text = completion_message(
             (TrackEntry("music", "music.mp3", None, "nhạc"),),

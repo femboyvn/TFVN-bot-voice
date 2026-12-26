@@ -18,7 +18,11 @@ Source comments, logs, and this README stay in English.
 The slash command gives you a private link to the panel. A take begins only when
 someone in that voice channel presses **Bắt đầu**. Anyone in the room can press **Dừng**.
 
-A take stores separate time-aligned MP3s: one per person who speaks, plus `music.mp3`, `tts.mp3`, and `soundboard.mp3`. Music is kept at full volume, not the ducked level heard in the call. The panel shows the elapsed time and how many people have spoken. When the take stops, the bot posts a track list in the same text channel and attaches `take.zip` when Discord accepts the file.
+A take stores separate time-aligned MP3s: one per person who speaks, plus `music.mp3`, `tts.mp3`, and `soundboard.mp3`. Music is kept at full volume, not the ducked level heard in the call. The panel shows the elapsed time and how many people have spoken.
+
+When the take ends, the bot posts a summary and attaches `take.zip` in the text
+channel. If Discord rejects the attachment, the bot sends a download link when
+R2 has one or explains how to get the saved file.
 
 Pressing **Dừng** is one way to finish. The take also finishes when the bot leaves, is force-disconnected, or the voice channel is deleted, and when it reaches `RECORDING_MAX_MINUTES` (default 120) or `RECORDING_MAX_BYTES` (default 2 GiB). A person leaving the room does not stop the take; later speech from that same account continues on their MP3.
 
