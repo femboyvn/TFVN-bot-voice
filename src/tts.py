@@ -18,6 +18,7 @@ from pathlib import Path
 import discord
 
 from .tts_normalize import TTSNormalizeError
+from .voice import stop_playback
 
 log = logging.getLogger(__name__)
 
@@ -250,7 +251,7 @@ async def play_tts_on_voice_client(
         except TimeoutError:
             log.warning("TTS playback timed out after %.1fs", play_timeout)
             if voice_client.is_playing():
-                voice_client.stop()
+                stop_playback(voice_client)
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(finished.wait(), timeout=2.0)
         return True

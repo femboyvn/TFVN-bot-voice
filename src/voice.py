@@ -6,12 +6,13 @@ import asyncio
 import contextlib
 import inspect
 import logging
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import discord
 from discord.ext import commands
 
-from .config import Settings
+if TYPE_CHECKING:
+    from .config import Settings
 
 log = logging.getLogger(__name__)
 _VOICE_CONNECT_LOCKS: dict[int, asyncio.Lock] = {}
@@ -182,6 +183,17 @@ def receiving_voice_client_class() -> type[discord.VoiceClient]:
     from discord.ext import voice_recv
 
     return voice_recv.VoiceRecvClient
+
+
+def stop_playback(voice_client: discord.VoiceClient) -> None:
+    """Stop outgoing audio without ending an active voice recording."""
+    # VoiceRecvClient.stop() also stops its reader. Plain discord.py clients
+    # only support stop() and have no reader to preserve.
+    stop_playing = getattr(voice_client, "stop_playing", None)
+    if callable(stop_playing):
+        stop_playing()
+    else:
+        voice_client.stop()
 
 
 def _stop_voice_playback(voice_client: object) -> None:

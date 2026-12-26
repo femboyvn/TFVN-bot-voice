@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, Mock, call, patch
 
 import discord
+from discord.ext.voice_recv import VoiceRecvClient
 
 from src.ducking import DuckingAudioSource
 from src.media import MediaExtractionError, QueuedTrack, Track
@@ -132,8 +133,31 @@ class GuildPlayerControlTests(unittest.TestCase):
         self.assertFalse(self.player.loop_current)
         self.assertFalse(self.player.loop_queue)
 
+    def test_skip_and_jump_leave_inbound_recording_running(self) -> None:
+        for action in ("skip", "jump"):
+            with self.subTest(action=action):
+                client = object.__new__(VoiceRecvClient)
+                playback = client._player = Mock()
+                playback.is_playing.return_value = True
+                reader = client._reader = Mock()
+                reader.is_listening.return_value = True
+                self.player.guild.voice_client = client
+                self.player.current = QueuedTrack("A", "https://youtu.be/a", 60)
+                self.player._music_active = True
+                self.player._skip_requested = False
+                self.player._state = PlaybackState.PLAYING
+
+                if action == "skip":
+                    self.assertTrue(self.player.skip())
+                else:
+                    self.assertIs(self.player.jump(10), JumpResult.SUCCESS)
+
+                playback.stop.assert_called_once_with()
+                self.assertTrue(client.is_listening())
+                reader.stop.assert_not_called()
+
     def test_skip_stops_active_voice_client_and_disables_loop(self) -> None:
-        voice_client = Mock()
+        voice_client = Mock(spec=discord.VoiceClient)
         voice_client.is_playing.return_value = True
         self.player.guild.voice_client = voice_client
         self.player.loop_current = True
@@ -212,7 +236,7 @@ class GuildPlayerControlTests(unittest.TestCase):
         self.assertTrue(self.player._skip_requested)
 
     def test_jump_stops_current_track_and_records_offset(self) -> None:
-        voice_client = Mock()
+        voice_client = Mock(spec=discord.VoiceClient)
         voice_client.is_playing.return_value = True
         voice_client.is_paused.return_value = False
         self.player.guild.voice_client = voice_client
@@ -231,7 +255,7 @@ class GuildPlayerControlTests(unittest.TestCase):
         voice_client.stop.assert_called_once_with()
 
     def test_latest_jump_wins_while_restart_is_pending(self) -> None:
-        voice_client = Mock()
+        voice_client = Mock(spec=discord.VoiceClient)
         voice_client.is_playing.return_value = True
         voice_client.is_paused.return_value = False
         self.player.guild.voice_client = voice_client
@@ -249,7 +273,7 @@ class GuildPlayerControlTests(unittest.TestCase):
         voice_client.stop.assert_called_once_with()
 
     def test_jump_preserves_paused_state(self) -> None:
-        voice_client = Mock()
+        voice_client = Mock(spec=discord.VoiceClient)
         voice_client.is_playing.return_value = True
         voice_client.is_paused.return_value = False
         self.player.guild.voice_client = voice_client
@@ -312,7 +336,7 @@ class GuildPlayerControlTests(unittest.TestCase):
         voice_client.stop.assert_not_called()
 
     def test_skip_overrides_pending_jump(self) -> None:
-        voice_client = Mock()
+        voice_client = Mock(spec=discord.VoiceClient)
         voice_client.is_playing.return_value = True
         voice_client.is_paused.return_value = False
         self.player.guild.voice_client = voice_client

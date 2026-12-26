@@ -28,7 +28,7 @@ from .tts import (
     play_tts_on_voice_client,
     tts_playback_timeout,
 )
-from .voice import disconnect_guild_voice_client
+from .voice import disconnect_guild_voice_client, stop_playback
 
 log = logging.getLogger(__name__)
 
@@ -395,7 +395,7 @@ class GuildPlayer:
             return False
 
         self._skip_requested = True
-        voice_client.stop()
+        stop_playback(voice_client)
         self._schedule_state_change()
         return True
 
@@ -508,7 +508,7 @@ class GuildPlayer:
             ),
         )
         self._state = PlaybackState.LOADING
-        voice_client.stop()
+        stop_playback(voice_client)
         self._schedule_state_change()
         return JumpResult.SUCCESS
 
@@ -519,7 +519,7 @@ class GuildPlayer:
 
         voice_client = self.guild.voice_client
         if voice_client and (voice_client.is_playing() or voice_client.is_paused()):
-            voice_client.stop()
+            stop_playback(voice_client)
 
         self._task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
@@ -809,7 +809,7 @@ class GuildPlayer:
                 return False
 
         if voice_client.is_playing() or voice_client.is_paused():
-            voice_client.stop()
+            stop_playback(voice_client)
 
         if self.frame_tap is not None:
             source = TappedAudioSource(source, self.frame_tap, "soundboard")
@@ -837,7 +837,7 @@ class GuildPlayer:
                 self.guild.id,
             )
             if voice_client.is_playing():
-                voice_client.stop()
+                stop_playback(voice_client)
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(finished.wait(), timeout=2.0)
             return False
