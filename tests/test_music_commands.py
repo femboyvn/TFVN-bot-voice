@@ -2064,6 +2064,52 @@ class RecordingCommandTests(unittest.IsolatedAsyncioTestCase):
         )
         self.addAsyncCleanup(self.cog.close)
 
+    async def test_repeat_record_links_existing_panel_without_redirecting_zip(self) -> None:
+        ctx = MagicMock(
+            guild=self.guild, author=self.interaction.user,
+            channel=self.channel, interaction=None,
+        )
+        ctx.send = AsyncMock()
+        ctx.defer = AsyncMock()
+        panel = self.channel.send.return_value
+        panel.jump_url = "https://discord.com/channels/1/8/123"
+        await self.cog.record.callback(self.cog, ctx)
+        ctx.send.assert_not_awaited()
+        await self.cog.ui_start_recording(self.interaction, 1, 7)
+        other = Mock(id=9, send=AsyncMock())
+        ctx.channel = other
+        await self.cog.record.callback(self.cog, ctx)
+        await self.cog.ui_stop_recording(self.interaction, 1, 7)
+
+        self.assertIn("file", self.channel.send.await_args.kwargs)
+        other.send.assert_not_awaited()
+        self.assertIn(panel.jump_url, ctx.send.await_args.args[0])
+
+    async def test_replaced_recording_panel_does_not_receive_an_earlier_take(self) -> None:
+        await self.cog.ui_start_recording(self.interaction, 1, 7)
+        other = Mock(id=9, send=AsyncMock())
+        await self.cog.recording_ui.post_panel(
+            other, 1, 7, voice_channel_name=self.voice.name,
+        )
+        await self.cog.ui_stop_recording(self.interaction, 1, 7)
+        self.assertEqual(other.send.await_count, 1)
+        self.assertIn("file", self.channel.send.await_args.kwargs)
+
+    async def test_recording_without_saved_channel_never_uses_a_new_panel(self) -> None:
+        self.cog.recordings.start(
+            guild_id=1, voice_channel_id=7, text_channel_id=None,
+            starter_id=15, voice_channel_name=self.voice.name,
+        )
+        finished = await asyncio.to_thread(self.cog.recordings.stop, 1)
+        await self.cog.recording_ui.post_panel(
+            self.channel, 1, 7, voice_channel_name=self.voice.name,
+        )
+        delivered = await self.cog._send_take_result(
+            self.guild, 1, finished, SyncResult(False, False, None),
+        )
+        self.assertFalse(delivered)
+        self.channel.send.assert_awaited_once()
+
     async def test_disconnected_panel_does_not_prevent_saving(self) -> None:
         panel = await self.cog.recording_ui.post_panel(
             self.channel, 1, 7, voice_channel_name=self.voice.name,

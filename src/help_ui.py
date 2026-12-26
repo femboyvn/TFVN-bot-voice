@@ -407,7 +407,7 @@ _COMMAND_DETAILS: dict[str, str] = {
         "Dùng `/record` để mở bảng ghi âm. Bot chỉ bắt đầu ghi khi một người "
         "trong kênh thoại bấm **Bắt đầu**. Hãy báo cho mọi người trước khi ghi.\n"
         "Bấm **Dừng** để lưu. Bot gửi `take.zip` vào kênh văn bản nơi bạn "
-        "bắt đầu ghi."
+        "bắt đầu ghi. Mở lại bảng ở kênh khác không đổi nơi nhận bản ghi."
     ),
     "playlist": (
         "Dùng `/playlist` để mở ngay thư viện riêng.\n"

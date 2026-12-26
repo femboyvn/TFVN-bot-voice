@@ -231,7 +231,6 @@ class RecordingPanelManager:
             current = self._records.get(guild_id)
             if current is not None and current.voice_channel_id == voice_channel_id:
                 current.voice_channel_name = voice_channel_name
-                current.destination = destination
                 current.view.sync(state)
                 try:
                     await current.message.edit(

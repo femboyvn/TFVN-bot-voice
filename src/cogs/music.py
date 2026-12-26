@@ -2348,8 +2348,11 @@ class MusicCog(commands.Cog, name="Music"):
         finished: FinishedTake,
         synced: SyncResult,
     ) -> bool:
+        # Reopening a panel must never redirect a take or a recovery report.
+        if finished.text_channel_id is None:
+            return False
         destination = self.recording_ui.destination(guild_id)
-        if destination is None and isinstance(finished.text_channel_id, int):
+        if getattr(destination, "id", None) != finished.text_channel_id:
             destination = await self._recording_channel(finished.text_channel_id)
         if destination is None:
             return False
