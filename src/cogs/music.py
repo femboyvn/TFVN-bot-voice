@@ -932,6 +932,17 @@ class MusicCog(commands.Cog, name="Music"):
             return
         async with self._operation_lock(guild.id):
             if after_id is not None:
+                # A newer join or move can finish while we wait for the lock.
+                # Trust the latest room when the gateway and client agree.
+                current_id = getattr(member_voice_channel(member), "id", None)
+                if (
+                    current_id is not None
+                    and current_id != after_id
+                    and current_id == live_voice_channel_id(guild)
+                ):
+                    if current_id == before_id:
+                        return
+                    after_id = current_id
                 take = self.recordings.active(guild.id)
                 if (
                     take is not None

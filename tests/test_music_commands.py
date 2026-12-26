@@ -110,6 +110,48 @@ class ChatRejoinTests(unittest.IsolatedAsyncioTestCase):
         self.synthesis.assert_called_once_with("Chào lần nữa", volume=0.7)
         self.guild.voice_client.play.assert_called_once()
 
+    async def test_delayed_move_cannot_stop_a_new_session_in_the_same_room(self) -> None:
+        await self._turn_off_and_leave()
+        member = Mock(id=55, bot=True, guild=self.guild)
+        other = Mock(id=8)
+        move = None
+
+        async def reconnect(**kwargs: object) -> discord.VoiceClient:
+            nonlocal move
+            member.voice.channel = other
+            move = asyncio.create_task(self.cog.on_voice_state_update(
+                member, Mock(channel=self.channel), Mock(channel=other)
+            ))
+            # The move handler waits on the join command's guild lock.
+            await asyncio.sleep(0)
+            member.voice.channel = self.channel
+            return await self._connect(**kwargs)
+
+        self.channel.connect.side_effect = reconnect
+        await self.cog.join.callback(self.cog, self.ctx)
+        await asyncio.wait_for(move, 1)
+        self.assertTrue(self.sessions.is_active(1))
+        await self._chat("Vẫn đang đọc")
+        await asyncio.wait_for(self.sessions.get(1)._queue.join(), 1)
+        self.guild.voice_client.play.assert_called_once()
+
+        # A real subsequent move must still stop reading the former room.
+        member.voice.channel = other
+        self.guild.voice_client.channel = other
+        await self.cog.on_voice_state_update(
+            member, Mock(channel=self.channel), Mock(channel=other)
+        )
+        self.assertFalse(self.sessions.is_active(1))
+
+    async def test_two_quick_moves_still_stop_the_original_room_reader(self) -> None:
+        await self.cog.join.callback(self.cog, self.ctx)
+        member = Mock(id=55, bot=True, guild=self.guild)
+        member.voice.channel = self.guild.voice_client.channel = Mock(id=9)
+        await self.cog.on_voice_state_update(
+            member, Mock(channel=self.channel), Mock(channel=Mock(id=8))
+        )
+        self.assertFalse(self.sessions.is_active(1))
+
     async def test_join_reads_first_chat_while_reconnecting_only_in_requested_room(self) -> None:
         await self._turn_off_and_leave()
 
