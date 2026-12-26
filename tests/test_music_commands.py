@@ -720,6 +720,14 @@ class StopVsLeaveTests(unittest.IsolatedAsyncioTestCase):
 
         player.speak_over_music.assert_awaited_once_with("Lan")
 
+    async def test_standalone_join_announcement_uses_the_recording_tap(self) -> None:
+        player = Mock(speak_over_music=AsyncMock(return_value=False))
+        self.players.get.return_value = player
+        self.bot.get_guild.return_value = self.ctx.guild
+        with patch("src.cogs.music.play_tts_on_voice_client") as speak:
+            await self.cog._announce_join_name(1, 7, "Lan")
+        self.assertIs(speak.await_args.kwargs["frame_tap"], player.frame_tap)
+
     async def test_deleted_bound_voice_channel_drops_panel_and_session(self) -> None:
         channel = MagicMock(spec=discord.VoiceChannel)
         channel.id = 7
@@ -2055,6 +2063,85 @@ class RecordingCommandTests(unittest.IsolatedAsyncioTestCase):
             Mock(recording_data_dir=tmp.name), encoder_factory=MemoryEncoder,
         )
         self.addAsyncCleanup(self.cog.close)
+
+    async def test_voice_channel_deletion_finishes_recording_without_music_panel(self) -> None:
+        self.cog.sessions.get.return_value = None
+        self.cog.sessions.stop = AsyncMock()
+        self.cog.playlists.clear_playback = AsyncMock()
+        await self.cog.ui_start_recording(self.interaction, 1, 7)
+        self.guild.voice_client = None
+        self.guild.get_channel.return_value = None
+        channel = Mock(spec=discord.VoiceChannel, id=7, guild=self.guild)
+        await self.cog.on_guild_channel_delete(channel)
+        self.assertIsNone(self.cog.recordings.active(1))
+        self.assertIsNone(self.players.get(1))
+        await self.cog.close()
+        self.assertIn("file", self.channel.send.await_args.kwargs)
+
+    async def test_recording_buttons_recheck_room_after_waiting_for_lock(self) -> None:
+        for action in ("start", "stop"):
+            with self.subTest(action=action):
+                self.interaction.user.voice.channel = self.voice
+                if action == "stop":
+                    await self.cog.ui_start_recording(self.interaction, 1, 7)
+                previous = self.cog.recordings.active(1)
+                callback = getattr(self.cog, f"ui_{action}_recording")
+                async with self.cog._operation_lock(1):
+                    pending = asyncio.create_task(callback(self.interaction, 1, 7))
+                    await asyncio.sleep(0)
+                    self.interaction.user.voice.channel = None
+                self.assertIn("kênh thoại", await pending)
+                self.assertIs(self.cog.recordings.active(1), previous)
+
+    async def test_record_before_music_captures_later_bot_audio(self) -> None:
+        result = await self.cog.ui_start_recording(self.interaction, 1, 7)
+        self.assertEqual(result, "")
+        take = self.cog.recordings.active(1)
+        player = await self.players.get_or_create(self.guild)
+        self.assertIsNotNone(player.frame_tap)
+        player.frame_tap.on_bot_frame(
+            music=b"\x01\x00" * 1920, overlay=b"\x02\x00" * 1920,
+            overlay_kind="soundboard",
+        )
+
+        self.assertEqual(await self.cog.ui_stop_recording(self.interaction, 1, 7), "")
+        self.assertTrue(take.tracks["music"].received_audio)
+        self.assertTrue(take.tracks["soundboard"].received_audio)
+        self.assertIsNone(player.frame_tap)
+        self.client.stop_listening.assert_called_once_with()
+
+    async def test_recording_keeps_idle_player_until_take_stops(self) -> None:
+        self.players.idle_timeout = 0.03
+        player = await self.players.get_or_create(self.guild)
+        self.assertEqual(await self.cog.ui_start_recording(self.interaction, 1, 7), "")
+        await asyncio.sleep(0.12)
+        self.assertIs(self.players.get(1), player)
+        self.client.disconnect.assert_not_awaited()
+
+        await self.cog.ui_stop_recording(self.interaction, 1, 7)
+        await asyncio.wait_for(player._task, timeout=1.0)
+        self.client.disconnect.assert_awaited_once()
+        self.assertIsNone(self.players.get(1))
+
+    async def test_recording_failure_releases_idle_player(self) -> None:
+        self.players.idle_timeout = 0.03
+        player = await self.players.get_or_create(self.guild)
+        self.client.listen = None
+        result = await self.cog.ui_start_recording(self.interaction, 1, 7)
+        self.assertIn("Không nhận được", result)
+        self.assertIsNone(self.cog.recordings.active(1))
+        self.assertIsNone(player.frame_tap)
+        await asyncio.wait_for(player._task, timeout=1.0)
+        self.client.disconnect.assert_awaited_once()
+
+    async def test_recording_storage_error_leaves_microphone_off_and_reports_failure(self) -> None:
+        self.cog.recordings.root = self.cog.recordings.root / "blocked"
+        self.cog.recordings.root.touch()
+        with self.assertLogs("src.cogs.music", level="ERROR"):
+            result = await self.cog.ui_start_recording(self.interaction, 1, 7)
+        self.assertIn("Không thể bắt đầu ghi âm", result)
+        self.assertIsNone(self.cog.recordings.active(1))
+        self.client.listen.assert_not_called()
 
     async def test_attachment_rejection_falls_back_to_the_saved_take_link(self) -> None:
         url = "https://example.test/saved-take.zip"

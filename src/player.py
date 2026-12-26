@@ -761,6 +761,12 @@ class GuildPlayer:
 
     def set_frame_tap(self, tap: FrameTap | None) -> None:
         """Copy later music, TTS, and soundboard frames into *tap*."""
+        # A take can outlast the entire music queue. Keep this player (and
+        # its voice connection) until the recorder detaches.
+        if self.frame_tap is None and tap is not None:
+            self.reserve_activity()
+        elif self.frame_tap is not None and tap is None:
+            self.release_activity()
         self.frame_tap = tap
         mixer = self._mixer
         if mixer is not None:

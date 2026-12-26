@@ -961,7 +961,9 @@ class MusicCog(commands.Cog, name="Music"):
             record.voice_channel_id == previous_channel_id
             or getattr(record.destination, "id", None) == previous_channel_id
         )
-        if require_binding and not session_bound and not panel_bound:
+        take = self.recordings.active(guild.id)
+        recording_bound = take is not None and take.voice_channel_id == previous_channel_id
+        if require_binding and not (session_bound or panel_bound or recording_bound):
             return
 
         await self._stop_all_and_disconnect(
@@ -2132,17 +2134,20 @@ class MusicCog(commands.Cog, name="Music"):
         guild_id: int,
         voice_channel_id: int,
     ) -> str:
+        guild = interaction.guild
+        error = self._interaction_access_error(interaction, guild_id, voice_channel_id)
+        if error:
+            return error
         if self.recordings.active(guild_id) is not None:
             return "Kênh này đang được ghi."
-        guild = interaction.guild
-        if guild is None or guild.id != guild_id:
-            return "Bảng điều khiển này không còn hợp lệ."
+        # Recording may be the first action in this room. Later music, TTS,
+        # and clips must all use the same tapped player.
+        player = await self.players.get_or_create(guild)
+        error = self._interaction_access_error(interaction, guild_id, voice_channel_id)
+        if error:
+            return error
         voice_client = guild.voice_client
-        if not voice_client_is_live(guild, voice_client):
-            return "Bot chưa kết nối kênh thoại."
         channel = getattr(voice_client, "channel", None)
-        if getattr(channel, "id", None) != voice_channel_id:
-            return "Bot đang ở kênh thoại khác. Hãy vào cùng kênh để điều khiển."
         channel_name = str(getattr(channel, "name", "") or "kênh thoại")
         text_channel_id = getattr(interaction.channel, "id", None)
         starter_id = getattr(interaction.user, "id", None)
@@ -2156,6 +2161,12 @@ class MusicCog(commands.Cog, name="Music"):
             )
         except RecordingBusy:
             return "Kênh này đang được ghi."
+        except (OSError, RecordingError):
+            log.exception("Could not create recording in guild %s", guild_id)
+            return (
+                "Không thể bắt đầu ghi âm. Hãy nhờ quản trị viên kiểm tra "
+                "dung lượng và quyền ghi của bot."
+            )
         try:
             sink = build_recording_sink(take, lambda: dave_session_of(voice_client))
             start_receive(voice_client, sink)
@@ -2166,9 +2177,7 @@ class MusicCog(commands.Cog, name="Music"):
             log.exception("Could not listen in guild %s", guild_id)
             self.recordings.abort(guild_id)
             return "Không nhận được tiếng từ kênh thoại."
-        player = self.players.get(guild_id)
-        if player is not None and hasattr(player, "set_frame_tap"):
-            player.set_frame_tap(TakeTap(take))
+        player.set_frame_tap(TakeTap(take))
         self._schedule_recording_watch(guild_id)
         if getattr(self.settings, "tts_enabled", False) is True:
             self._schedule_recording_announcement(guild)
@@ -2181,6 +2190,9 @@ class MusicCog(commands.Cog, name="Music"):
         voice_channel_id: int,
     ) -> str:
         async with self._operation_lock(guild_id):
+            error = self._interaction_access_error(interaction, guild_id, voice_channel_id)
+            if error:
+                return error
             take = self.recordings.active(guild_id)
             if take is None:
                 return "Chưa có bản ghi nào đang chạy."
@@ -2279,7 +2291,7 @@ class MusicCog(commands.Cog, name="Music"):
         if voice_client is not None:
             stop_receive(voice_client)
         player = self.players.get(guild_id)
-        if player is not None and hasattr(player, "set_frame_tap"):
+        if player is not None:
             player.set_frame_tap(None)
         current = asyncio.current_task()
         watch = self._recording_watches.get(guild_id)
@@ -2511,6 +2523,7 @@ class MusicCog(commands.Cog, name="Music"):
             name,
             volume=self.settings.default_volume,
             skip_if_busy=True,
+            frame_tap=player.frame_tap if player is not None else None,
         )
 
     def _voice_client_channel_missing(self, guild: discord.Guild) -> bool:
