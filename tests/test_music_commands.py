@@ -2133,6 +2133,29 @@ class RecordingCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result, "")
         self.assertIn("file", self.channel.send.await_args.kwargs)
 
+    async def test_missing_encoder_does_not_report_a_manifest_only_zip_as_saved(self) -> None:
+        self.cog.recordings._factory = Mock(side_effect=OSError("Missing encoder"))
+        await self.cog.ui_start_recording(self.interaction, 1, 7)
+        with self.assertLogs("src", level="ERROR"):
+            result = await self.cog.ui_stop_recording(self.interaction, 1, 7)
+        self.assertIn("Không tạo được", result)
+        self.channel.send.assert_not_awaited()
+
+    async def test_partial_export_identifies_missing_audio_in_the_channel(self) -> None:
+        def encoder(path: Path, bitrate: str) -> MemoryEncoder:
+            if path.name.startswith("music."):
+                raise OSError("Missing encoder")
+            return MemoryEncoder(path, bitrate)
+
+        self.cog.recordings._factory = encoder
+        await self.cog.ui_start_recording(self.interaction, 1, 7)
+        with self.assertLogs("src.recording", level="ERROR"):
+            await self.cog.ui_stop_recording(self.interaction, 1, 7)
+        message = self.channel.send.await_args.args[0]
+        self.assertIn("Thiếu 1", message)
+        self.assertNotIn("Track: nhạc", message)
+        self.assertIn("file", self.channel.send.await_args.kwargs)
+
     async def test_voice_channel_deletion_finishes_recording_without_music_panel(self) -> None:
         self.cog.sessions.get.return_value = None
         self.cog.sessions.stop = AsyncMock()

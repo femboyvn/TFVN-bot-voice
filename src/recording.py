@@ -500,6 +500,7 @@ class FinishedTake:
     text_channel_id: int | None = None
     recovered: bool = False
     closed_chunks: int = 0
+    missing_tracks: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -702,7 +703,12 @@ class Take:
                     writer.close()
                 except Exception:
                     log.exception("Could not close a recording stem in %s", self.directory)
-            entries = self._entries()
+            expected = self._entries()
+            entries = tuple(
+                entry for entry in expected if (self.directory / entry.filename).is_file()
+            )
+            if not entries:
+                raise RecordingError("Không tạo được tệp âm thanh nào cho bản ghi.")
             duration = end_index * FRAME_SECONDS
             self._write_manifest(entries, duration_seconds=duration)
             zip_path = self.directory / "take.zip"
@@ -715,6 +721,7 @@ class Take:
             tracks=entries,
             voice_channel_name=self.voice_channel_name,
             text_channel_id=self.text_channel_id,
+            missing_tracks=len(expected) - len(entries),
         )
 
     def discard(self) -> None:
@@ -1290,6 +1297,7 @@ def completion_message(
     too_large: bool,
     recovered: bool = False,
     closed_chunks: int = 0,
+    missing_tracks: int = 0,
 ) -> str:
     """Vietnamese channel message for a finished take."""
     names = [
@@ -1314,6 +1322,8 @@ def completion_message(
             f"Đã lưu bản ghi ({format_duration(duration_seconds)}).",
             track_list,
         ]
+    if missing_tracks:
+        lines.append(f"Thiếu {missing_tracks} tệp âm thanh do lỗi ghi. Các tệp còn lại đã được lưu.")
     if r2_synced:
         lines.append("Đã đồng bộ lên R2.")
     elif r2_error:

@@ -2398,6 +2398,7 @@ class MusicCog(commands.Cog, name="Music"):
                 too_large=too_large,
                 recovered=finished.recovered,
                 closed_chunks=finished.closed_chunks,
+                missing_tracks=finished.missing_tracks,
             )
 
         mentions = discord.AllowedMentions.none()
