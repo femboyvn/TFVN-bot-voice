@@ -12,6 +12,7 @@ import contextlib
 import logging
 import math
 import unicodedata
+import weakref
 from dataclasses import dataclass, field, replace
 from typing import Any, Protocol, Sequence
 
@@ -1018,29 +1019,54 @@ def _toggle_label(title: str, enabled: bool) -> str:
     return f"{title}: {_on_off(enabled)}"
 
 
+def chat_reading_at_click(interaction: discord.Interaction) -> bool | None:
+    """Read the clicked button from Discord's snapshot, even during a refresh."""
+    data = getattr(interaction, "data", None)
+    if not isinstance(data, dict) or not data.get("custom_id"):
+        return None
+    if interaction.message is None:
+        return None
+    for row in interaction.message.components:
+        for component in getattr(row, "children", ()):
+            if getattr(component, "custom_id", None) == data["custom_id"]:
+                if component.style == discord.ButtonStyle.success:
+                    return True
+                if component.style == discord.ButtonStyle.secondary:
+                    return False
+    return None
+
+
 class AudioSettingsMenuView(_RequesterView):
     """Private on/off controls opened from the music panel."""
 
     def __init__(self, panel: MusicPanelView, requester_id: int) -> None:
         super().__init__(requester_id, timeout=SEARCH_VIEW_TIMEOUT)
         self.panel = panel
+        self._edit_lock = asyncio.Lock()
+        self._rendered_settings: tuple[GuildAudioSettings, bool, bool, bool] | None = None
         self.sync()
 
-    def sync(self) -> None:
+    def sync(self) -> bool:
         actions = self.panel.actions
         guild_id = self.panel.guild_id
         settings = actions.ui_audio_settings(guild_id)
         tts_available = actions.ui_tts_available()
+        title_reading = actions.ui_title_reading_enabled(guild_id)
+        chat_reading = actions.ui_chat_reading_enabled(guild_id)
+        state = (settings, tts_available, title_reading, chat_reading)
+        if self._rendered_settings == state:
+            return False
+        self._rendered_settings = state
         self._set_toggle(
             self.read_song_title,
             "Đọc tên bài hát",
-            actions.ui_title_reading_enabled(guild_id),
+            title_reading,
             tts_available,
         )
         self._set_toggle(
             self.read_chat,
             "Đọc tin nhắn",
-            actions.ui_chat_reading_enabled(guild_id),
+            chat_reading,
             tts_available,
         )
         self._set_toggle(
@@ -1073,6 +1099,25 @@ class AudioSettingsMenuView(_RequesterView):
             settings.announce_mute,
             tts_available,
         )
+        return True
+
+    async def refresh(self) -> None:
+        """Keep an open menu current when a command or another member changes it."""
+        async with self._edit_lock:
+            if self.message is None or self.is_finished() or self.panel.is_finished():
+                return
+            if not self.sync():
+                return
+            try:
+                # A previous confirmation can now contradict the button labels.
+                await self.message.edit(content=None, embed=self.render_embed(), view=self)
+            except (discord.NotFound, discord.Forbidden):
+                self.stop()
+            except (discord.HTTPException, OSError):
+                self._rendered_settings = None
+                log.warning(
+                    "Could not refresh audio settings in guild %s", self.panel.guild_id
+                )
 
     @staticmethod
     def _set_toggle(
@@ -1139,12 +1184,13 @@ class AudioSettingsMenuView(_RequesterView):
                 panel.voice_channel_id,
                 kind,
             )
-        self.sync()
-        await interaction.edit_original_response(
-            content=message,
-            embed=self.render_embed(),
-            view=self,
-        )
+        async with self._edit_lock:
+            self.sync()
+            await interaction.edit_original_response(
+                content=message,
+                embed=self.render_embed(),
+                view=self,
+            )
         await panel.manager.refresh(panel.guild_id)
 
     @discord.ui.button(label="Đọc tên bài hát: Bật", style=discord.ButtonStyle.success, row=0)
@@ -1266,7 +1312,12 @@ class MusicPanelView(discord.ui.View):
         self.guild_id = guild_id
         self.voice_channel_id = voice_channel_id
         self._registered = False
+        self._settings_menus: weakref.WeakSet[AudioSettingsMenuView] = weakref.WeakSet()
         self.sync(snapshot)
+
+    async def refresh_settings_menus(self) -> None:
+        if self._settings_menus:
+            await asyncio.gather(*(menu.refresh() for menu in self._settings_menus))
 
     def sync(self, snapshot: PlayerSnapshot | None) -> None:
         state = snapshot.state if snapshot is not None else PlaybackState.IDLE
@@ -1494,6 +1545,9 @@ class MusicPanelView(discord.ui.View):
             embed=view.render_embed(),
         )
         view.message = message
+        self._settings_menus.add(view)
+        # The session can change while Discord is sending the menu.
+        await view.refresh()
 
     @discord.ui.button(
         label="Rời",
@@ -1911,6 +1965,7 @@ class MusicPanelManager:
                     record.view.stop()
                     return
                 record.applied_version = target_version
+                await record.view.refresh_settings_menus()
 
     def request_refresh(
         self,

@@ -1115,6 +1115,40 @@ class InteractionViewTests(unittest.IsolatedAsyncioTestCase):
 
 
 class PanelManagerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_chat_state_refresh_only_edits_live_menus_when_it_changes(self) -> None:
+        actions = _Actions()
+        manager = MusicPanelManager(actions)
+        self.addAsyncCleanup(manager.close)
+        public = MagicMock(id=1, edit=AsyncMock())
+        await manager.post_panel(MagicMock(send=AsyncMock(return_value=public)), 1, 2)
+        panel = manager.get(1).view
+        menus = []
+        for user_id in (10, 11, 12):
+            opened = _interaction(user_id)
+            opened.original_response.return_value = MagicMock(edit=AsyncMock())
+            await panel.audio_settings.callback(opened)
+            menus.append(opened.response.send_message.await_args.kwargs["view"])
+        live, expired, deleted = menus
+        expired.stop()
+        deleted.message.edit.side_effect = discord.NotFound(
+            MagicMock(status=404, reason="Not Found"), "Gone"
+        )
+        await manager.refresh(1)
+        live.message.edit.assert_not_awaited()
+        actions.chat_reading = True
+        await manager.refresh(1)
+        await manager.refresh(1)
+        self.assertIs(manager.get(1).view, panel)
+        self.assertEqual(live.read_chat.label, "Đọc tin nhắn: Bật")
+        live.message.edit.assert_awaited_once()
+        expired.message.edit.assert_not_awaited()
+        deleted.message.edit.assert_awaited_once()
+        actions.chat_reading = False
+        await manager.refresh(1)
+        self.assertEqual(live.read_chat.label, "Đọc tin nhắn: Tắt")
+        self.assertEqual(live.message.edit.await_count, 2)
+        deleted.message.edit.assert_awaited_once()
+
     async def test_panel_shows_tts_disabled_even_after_refresh_and_bump(self) -> None:
         actions = _Actions(_snapshot())
         actions.tts_available = False

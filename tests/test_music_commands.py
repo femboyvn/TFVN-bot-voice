@@ -24,6 +24,7 @@ from src.music_ui import (
 from src.player import GuildAudioSettings, JumpResult, PlayerManager
 from src.playlists import PlaybackSession
 from src.recording import RecordingService, SyncResult, _write_take_zip
+from src.session import SessionManager
 from src.soundboard import SoundboardEntry
 from tests.test_recording import MemoryEncoder
 
@@ -198,6 +199,60 @@ class StopVsLeaveTests(unittest.IsolatedAsyncioTestCase):
         self.sessions.start.assert_called_once_with(self.ctx.guild, channel)
         self.cog.music_ui.refresh.assert_awaited_once_with(1)
         self.assertIn("theo dõi chat", self.ctx.send.await_args.args[0])
+
+    async def test_join_after_turning_off_chat_updates_open_settings_and_reads(self) -> None:
+        self.bot.loop = asyncio.get_running_loop()
+        self.bot.get_guild.return_value = self.ctx.guild
+        self.players.get.return_value = None
+        tts = Mock()
+        tts.create_audio_source.return_value = (Mock(), None)
+        sessions = SessionManager(self.bot, tts, volume=0.7)
+        self.cog.sessions = sessions
+        self.addAsyncCleanup(sessions.close_all)
+        self.addAsyncCleanup(self.cog.music_ui.close)
+        channel = MagicMock(spec=discord.VoiceChannel, id=7)
+        channel.name = "Phòng nhạc"
+        client = MagicMock(spec=discord.VoiceClient, channel=channel)
+        client.is_connected.return_value = True
+        client.is_playing.return_value = client.is_paused.return_value = False
+        client.play.side_effect = lambda source, *, after: after(None)
+        self.ctx.guild.voice_client = self.ctx.voice_client = client
+        self.ctx.author.voice.channel = channel
+        self.ctx.author.id = 10
+        await self.cog.join.callback(self.cog, self.ctx)
+        await self.cog.music_ui.post_panel(self.ctx.channel, 1, 7)
+        panel = self.cog.music_ui.get(1).view
+
+        opened = self._make_panel_interaction()
+        opened.response.is_done.return_value = False
+        opened.response.send_message = AsyncMock()
+        private_message = Mock(edit=AsyncMock())
+        opened.original_response = AsyncMock(return_value=private_message)
+        await panel.audio_settings.callback(opened)
+        menu = opened.response.send_message.await_args.kwargs["view"]
+        toggle = self._make_panel_interaction()
+        toggle.response.defer = AsyncMock()
+        toggle.edit_original_response = AsyncMock()
+        await menu.read_chat.callback(toggle)
+        self.assertFalse(sessions.is_active(1))
+        self.assertEqual(menu.read_chat.label, "Đọc tin nhắn: Tắt")
+        private_message.edit.assert_not_awaited()
+
+        await self.cog.join.callback(self.cog, self.ctx)
+        self.assertTrue(sessions.is_active(1))
+        self.assertEqual(panel.toggle_chat_reading.label, "Đọc tin nhắn: Bật")
+        message = Mock(
+            guild=self.ctx.guild, channel=channel, clean_content="Xin chào",
+            author=Mock(bot=False, id=10, display_name="Lan"),
+        )
+        await self.cog.on_message(message)
+        await asyncio.wait_for(sessions.get(1)._queue.join(), 1)
+        tts.create_audio_source.assert_called_once_with("Xin chào", volume=0.7)
+        client.play.assert_called_once()
+        self.assertEqual(menu.read_chat.label, "Đọc tin nhắn: Bật")
+        private_message.edit.assert_awaited_once()
+        self.assertIs(private_message.edit.await_args.kwargs["view"], menu)
+        self.assertIsNone(private_message.edit.await_args.kwargs["content"])
 
     async def test_disabled_tts_does_not_join_or_suggest_a_silent_session(self) -> None:
         self.settings.tts_enabled = False
@@ -1236,6 +1291,22 @@ class StopVsLeaveTests(unittest.IsolatedAsyncioTestCase):
         result = await asyncio.wait_for(task, timeout=1.0)
         self.sessions.get.assert_not_called()
         self.assertIn("thay thế", result.lower())
+
+    async def test_click_on_old_off_button_does_not_undo_join(self) -> None:
+        interaction = self._make_panel_interaction()
+        interaction.data = {"custom_id": "chat"}
+        interaction.message.components = [
+            Mock(children=[
+                Mock(custom_id="title", style=discord.ButtonStyle.success),
+                Mock(custom_id="chat", style=discord.ButtonStyle.secondary),
+            ]),
+        ]
+        self.sessions.get.return_value = Mock(active=True, voice_channel_id=7)
+        self.sessions.stop = AsyncMock()
+        self.players.get.return_value = None
+        result = await self.cog.ui_toggle_chat_reading(interaction, 1, 7)
+        self.sessions.stop.assert_not_awaited()
+        self.assertIn("đang bật", result)
 
     async def test_chat_toggle_on_reconnects_bound_room_and_starts_session(
         self,

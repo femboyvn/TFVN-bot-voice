@@ -35,6 +35,7 @@ from ..music_ui import (
     AddInputResult,
     AudioSettingsValidationError,
     MusicPanelManager,
+    chat_reading_at_click,
     format_audio_settings,
     format_panel_bump_interval,
     parse_name_announce,
@@ -1841,10 +1842,13 @@ class MusicCog(commands.Cog, name="Music"):
                 return "Bảng điều khiển này không còn hợp lệ."
 
             session = self.sessions.get(guild_id)
-            if session is not None and session.active:
-                if session.voice_channel_id != voice_channel_id:
-                    return "Bảng điều khiển này không còn gắn với phiên chat TTS."
-
+            active = session is not None and session.active
+            if active and session.voice_channel_id != voice_channel_id:
+                return "Bảng điều khiển này không còn gắn với phiên chat TTS."
+            displayed = chat_reading_at_click(interaction)
+            if displayed is not None and displayed != active:
+                return "Đọc tin nhắn đang bật." if active else "Đọc tin nhắn đang tắt."
+            if active:
                 player = self.players.get(guild_id)
                 music_pending = False
                 if player is not None:
