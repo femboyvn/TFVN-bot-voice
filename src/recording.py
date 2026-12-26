@@ -681,7 +681,7 @@ class Take:
             duration = end_index * FRAME_SECONDS
             self._write_manifest(entries, duration_seconds=duration)
             zip_path = self.directory / "take.zip"
-            self._write_zip(zip_path, entries)
+            _write_take_zip(zip_path, entries)
         finally:
             if acquired:
                 self._write_lock.release()
@@ -911,14 +911,18 @@ class Take:
             ),
         )
 
-    def _write_zip(self, zip_path: Path, entries: Sequence[TrackEntry]) -> None:
-        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-            manifest = self.directory / "manifest.json"
-            archive.write(manifest, "manifest.json")
+
+def _write_take_zip(zip_path: Path, entries: Sequence[TrackEntry]) -> None:
+    """Publish only closed archives. Recovery treats take.zip as a finished take."""
+    temporary = zip_path.with_suffix(".zip.partial")
+    try:
+        with zipfile.ZipFile(temporary, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            archive.write(zip_path.parent / "manifest.json", "manifest.json")
             for entry in entries:
-                path = self.directory / entry.filename
-                if path.is_file():
-                    archive.write(path, entry.filename)
+                archive.write(zip_path.parent / entry.filename, entry.filename)
+        os.replace(temporary, zip_path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def _atomic_json(path: Path, payload: object) -> None:
@@ -1146,7 +1150,10 @@ def assemble_crashed_session(
     session = _read_json(directory / "session.json") or {}
     checkpoint = _read_json(directory / "checkpoint.json") or {}
     meta = {**session, **checkpoint}
+    # A failed ZIP write may have left complete MP3s and a newer manifest.
+    manifest = _read_json(directory / "manifest.json") or {}
     names = _checkpoint_names(checkpoint)
+    names.update(_checkpoint_names(manifest))
     stems = sorted(set(grouped) | set(finals), key=_stem_sort_key)
     entries: list[TrackEntry] = []
     max_frames = 0
@@ -1200,6 +1207,9 @@ def assemble_crashed_session(
     if isinstance(starter_id, bool) or not isinstance(starter_id, int):
         starter_id = None
     duration = max_frames * FRAME_SECONDS
+    saved_duration = manifest.get("duration_seconds")
+    if isinstance(saved_duration, (int, float)) and not isinstance(saved_duration, bool):
+        duration = max(duration, saved_duration)
     zip_path = directory / "take.zip"
     _atomic_json(
         directory / "manifest.json",
@@ -1217,12 +1227,7 @@ def assemble_crashed_session(
             entries=entries,
         ),
     )
-    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-        archive.write(directory / "manifest.json", "manifest.json")
-        for entry in entries:
-            path = directory / entry.filename
-            if path.is_file():
-                archive.write(path, entry.filename)
+    _write_take_zip(zip_path, entries)
     return FinishedTake(
         guild_id=guild_id,
         session_id=session_id,
@@ -1275,12 +1280,17 @@ def completion_message(
         for track in tracks
     ]
     track_list = "Track: " + ", ".join(names) + "."
-    if recovered:
+    if recovered and closed_chunks:
         lines = [
             f"Đã khôi phục bản ghi dở ({format_duration(duration_seconds)}).",
             f"Đã giữ {closed_chunks} đoạn MP3 đã đóng.",
             track_list,
             "Đoạn cuối chưa đóng có thể bị mất vì bot dừng giữa chừng.",
+        ]
+    elif recovered:
+        lines = [
+            f"Đã khôi phục bản ghi từ các tệp MP3 ({format_duration(duration_seconds)}).",
+            track_list,
         ]
     else:
         lines = [

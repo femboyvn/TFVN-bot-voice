@@ -500,6 +500,33 @@ class ChunkRecoveryTests(unittest.TestCase):
             service.mark_reported(finished)
             self.assertEqual(service.recover_local(), [])
 
+    def test_interrupted_zip_can_be_rebuilt_from_completed_stems(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            service = self._service(tmp, chunk_frames=750)
+            take = service.start(
+                guild_id=3, voice_channel_id=4, text_channel_id=5,
+                starter_id=6, voice_channel_name="Phòng",
+            )
+            take.submit_speaker(6, "Lan", _tone(60), index=99)
+            with patch.object(zipfile.ZipFile, "write", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    service.stop(3)
+                self.assertFalse((take.directory / "take.zip").exists())
+                with self.assertLogs("src.recording", level="ERROR"):
+                    self.assertEqual(service.recover_local(), [])
+                self.assertFalse((take.directory / "take.zip").exists())
+
+            recovered, = service.recover_local()
+            self.assertTrue(recovered.recovered)
+            self.assertEqual(recovered.duration_seconds, 2.0)
+            self.assertEqual(recovered.text_channel_id, 5)
+            self.assertIn("Lan", [t.display_name for t in recovered.tracks])
+            with zipfile.ZipFile(recovered.zip_path) as archive:
+                self.assertIsNone(archive.testzip())
+                self.assertIn("user-6.mp3", archive.namelist())
+            service.mark_reported(recovered)
+            self.assertEqual(service.recover_local(), [])
+
     def test_wall_clock_seals_a_short_chunk(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             service = self._service(tmp, chunk_frames=10_000, chunk_seconds=0.05)
