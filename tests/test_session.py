@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import unittest
 from unittest.mock import Mock
 
@@ -462,7 +461,7 @@ class VoiceSessionOfferTests(unittest.IsolatedAsyncioTestCase):
             await session.close()
 
     async def _quiet_session(self, *, name_announce: bool = False) -> VoiceSession:
-        """Session whose speak loop is stopped so tests can read the queue."""
+        """Inspect queued lines synchronously before yielding to the worker."""
         bot = Mock()
         bot.loop = asyncio.get_running_loop()
         guild = Mock()
@@ -480,9 +479,6 @@ class VoiceSessionOfferTests(unittest.IsolatedAsyncioTestCase):
             volume=0.5,
             name_announce=name_announce,
         )
-        session._task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await session._task
         return session
 
     def _offer(

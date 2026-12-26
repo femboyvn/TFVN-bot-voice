@@ -128,6 +128,66 @@ class ChatRejoinTests(unittest.IsolatedAsyncioTestCase):
             ["Câu đầu", "Câu sau"],
         )
 
+    async def test_rejoin_does_not_wait_for_or_replay_previous_connection_audio(self) -> None:
+        await self.cog.join.callback(self.cog, self.ctx)
+        old = self.sessions.get(1)
+        playing = asyncio.Event()
+        # The old connection vanishes before its playback callback arrives.
+        self.guild.voice_client.play.side_effect = lambda *a, **kw: playing.set()
+        await self._chat("Đang đọc")
+        await asyncio.wait_for(playing.wait(), 1)
+        await self._chat("Đợi ở phiên cũ")
+        self.guild.voice_client = None
+        await self.cog.join.callback(self.cog, self.ctx)
+        self.assertFalse(old.active)
+        self.assertTrue(old._task.done())
+        self.assertTrue(old._queue.empty())
+        await asyncio.wait_for(old._queue.join(), 1)
+        await self._chat("Phiên mới")
+        await asyncio.wait_for(self.sessions.get(1)._queue.join(), 1)
+        self.assertEqual(
+            [call.args[0] for call in self.synthesis.call_args_list],
+            ["Đang đọc", "Phiên mới"],
+        )
+        self.guild.voice_client.play.assert_called_once()
+
+    async def test_repeated_join_on_a_live_connection_keeps_one_reader(self) -> None:
+        await self.cog.join.callback(self.cog, self.ctx)
+        current = self.sessions.get(1)
+        await self.cog.join.callback(self.cog, self.ctx)
+        self.assertIs(self.sessions.get(1), current)
+        self.channel.connect.assert_awaited_once()
+        await self._chat("Chỉ một lần")
+        await asyncio.wait_for(current._queue.join(), 1)
+        self.guild.voice_client.play.assert_called_once()
+
+    async def test_join_recovers_when_the_reader_has_stopped(self) -> None:
+        await self.cog.join.callback(self.cog, self.ctx)
+        old = self.sessions.get(1)
+        old._task.cancel()
+        await asyncio.gather(old._task, return_exceptions=True)
+        self.assertFalse(self.cog.ui_chat_reading_enabled(1))
+        self.assertFalse(old.enqueue_speech("Phiên cũ"))
+        await self.cog.join.callback(self.cog, self.ctx)
+        self.assertIsNot(self.sessions.get(1), old)
+        await self._chat("Đã trở lại")
+        await asyncio.wait_for(self.sessions.get(1)._queue.join(), 1)
+        self.guild.voice_client.play.assert_called_once()
+
+    async def test_client_error_on_one_line_does_not_silence_the_next(self) -> None:
+        await self.cog.join.callback(self.cog, self.ctx)
+        client = self.guild.voice_client
+        session = self.sessions.get(1)
+        with patch.object(client, "is_playing", side_effect=RuntimeError("voice busy")):
+            with self.assertLogs("src.session", level="ERROR") as logs:
+                await self._chat("Lỗi tạm thời")
+                await asyncio.wait_for(session._queue.join(), 1)
+        self.assertNotIn("Lỗi tạm thời", str(logs.output))
+        await self._chat("Đọc tiếp")
+        await asyncio.wait_for(session._queue.join(), 1)
+        self.synthesis.assert_called_once_with("Đọc tiếp", volume=0.7)
+        client.play.assert_called_once()
+
     async def test_rejoin_drops_failed_attempts_and_chat_before_the_command(self) -> None:
         async def fail(**kwargs: object) -> None:
             await self._chat("Chưa vào được")
@@ -414,6 +474,7 @@ class StopVsLeaveTests(unittest.IsolatedAsyncioTestCase):
         stale_session.voice_channel_id = 7
         stale_session.voice_channel_name = "Cũ"
         self.sessions.get.return_value = stale_session
+        self.sessions.stop = AsyncMock(return_value=True)
         self.sessions.is_active.return_value = True
         self.sessions.start.return_value = stale_session
         self.ctx.guild.voice_client = None
@@ -433,6 +494,7 @@ class StopVsLeaveTests(unittest.IsolatedAsyncioTestCase):
             await self.cog.join.callback(self.cog, self.ctx)
 
         connect.assert_awaited_once_with(self.ctx, self.settings)
+        self.sessions.stop.assert_awaited_once_with(self.ctx.guild.id)
         self.sessions.start.assert_called_once_with(self.ctx.guild, new_channel)
 
     async def test_music_after_disconnect_does_not_require_deleted_session_room(

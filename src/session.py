@@ -324,7 +324,7 @@ class VoiceSession:
         self.name_announce = bool(name_announce)
         # Last chat author whose line was actually queued. A repeat skips the name.
         self._last_chat_speaker_key: str | None = None
-        self._queue: asyncio.Queue[str | None] = asyncio.Queue(maxsize=queue_max)
+        self._queue: asyncio.Queue[str] = asyncio.Queue(maxsize=queue_max)
         self._closed = False
         self._task = asyncio.create_task(
             self._speak_loop(),
@@ -333,7 +333,7 @@ class VoiceSession:
 
     @property
     def active(self) -> bool:
-        return not self._closed
+        return not self._closed and not self._task.done()
 
     def set_name_announce(self, enabled: bool) -> bool:
         """Enable or disable speaker-name prefix in TTS. Returns the new value.
@@ -357,8 +357,8 @@ class VoiceSession:
         self._last_chat_speaker_key = None
 
     def enqueue_speech(self, text: str) -> bool:
-        """Queue TTS text. Drops oldest entry if the queue is full. Returns False if closed."""
-        if self._closed:
+        """Queue text for the live reader, dropping the oldest line if full."""
+        if not self.active:
             return False
         cleaned = text.strip()
         if not cleaned:
@@ -434,24 +434,21 @@ class VoiceSession:
         if self._closed:
             return
         self._closed = True
-        # Wake the worker so it can exit promptly.
-        with contextlib.suppress(asyncio.QueueFull):
-            self._queue.put_nowait(None)
         self._task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await self._task
+        while not self._queue.empty():
+            self._queue.get_nowait()
+            self._queue.task_done()
 
     async def _speak_loop(self) -> None:
         while not self._closed:
-            try:
-                text = await self._queue.get()
-            except asyncio.CancelledError:
-                raise
-            if text is None or self._closed:
-                self._queue.task_done()
-                return
+            text = await self._queue.get()
             try:
                 await self._speak_when_ready(text)
+            except Exception:
+                # A voice error on one line must not silence the whole session.
+                log.exception("Chat speech failed in guild %s", self.guild.id)
             finally:
                 self._queue.task_done()
 

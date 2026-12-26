@@ -279,6 +279,16 @@ class MusicCog(commands.Cog, name="Music"):
             if room_id is not None:
                 self._joining_chats[key] = pending
             try:
+                # A late disconnect event may have left the reader waiting on
+                # the previous client's playback callback. Never carry its
+                # queue across a new voice connection.
+                existing = self.sessions.get(ctx.guild.id)
+                if (
+                    room_id is not None
+                    and existing is not None
+                    and live_voice_channel_id(ctx.guild) != existing.voice_channel_id
+                ):
+                    await self.sessions.stop(ctx.guild.id)
                 voice_client = await self._connect_for_context(ctx)
             finally:
                 self._joining_chats.pop(key, None)
