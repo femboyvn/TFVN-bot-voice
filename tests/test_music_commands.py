@@ -975,6 +975,22 @@ class StopVsLeaveTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("en", result)
         self.assertIn("Tắt", result)
 
+    async def test_volume_form_keeps_toggles_changed_while_it_was_open(self) -> None:
+        self.players.audio_settings.return_value = GuildAudioSettings(
+            0.7, 0.2, "vi", True, announce_join=False, announce_leave=True,
+            announce_deafen=True, announce_mute=True,
+        )
+        self.players.set_audio_settings.side_effect = lambda guild_id, settings: settings
+        await self.cog.ui_update_audio_settings(
+            self._make_panel_interaction(), 1, 7, GuildAudioSettings(0.55, 0.15, "en"),
+        )
+        self.players.set_audio_settings.assert_called_once_with(
+            1, GuildAudioSettings(
+                0.55, 0.15, "en", True, announce_join=False, announce_leave=True,
+                announce_deafen=True, announce_mute=True,
+            ),
+        )
+
     async def test_panel_audio_settings_store_bump_interval_and_report_it(
         self,
     ) -> None:

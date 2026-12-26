@@ -1982,9 +1982,17 @@ class MusicCog(commands.Cog, name="Music"):
                         "Thời gian đưa bảng lên phải là 0 hoặc số phút "
                         "từ 1 đến 1440."
                     )
-            if not self.settings.tts_enabled:
-                current = self.players.audio_settings(guild_id)
-                settings = replace(current, music_volume=settings.music_volume)
+            # Only merge fields editable in the form. A member may have
+            # changed the separate toggles since the form was opened.
+            current = self.players.audio_settings(guild_id)
+            settings = replace(
+                current,
+                music_volume=settings.music_volume,
+                duck_level=settings.duck_level if self.settings.tts_enabled else current.duck_level,
+                tts_language=(
+                    settings.tts_language if self.settings.tts_enabled else current.tts_language
+                ),
+            )
             try:
                 applied = self.players.set_audio_settings(guild_id, settings)
             except (TypeError, ValueError):
