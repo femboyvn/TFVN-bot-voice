@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import discord
 
@@ -14,6 +14,7 @@ from src.tts import (
     TextToSpeech,
     normalize_tts_language,
     now_playing_speech,
+    play_tts_on_voice_client,
 )
 from src.tts_normalize import TeencodeNormalizer
 
@@ -43,6 +44,22 @@ class NowPlayingSpeechTests(unittest.TestCase):
 
     def test_falls_back_for_blank_title(self) -> None:
         self.assertEqual(now_playing_speech("   "), "Đang phát Không có tiêu đề")
+
+
+class SpeechPlaybackTests(unittest.IsolatedAsyncioTestCase):
+    async def test_busy_after_synthesis_closes_unused_source_and_removes_file(self) -> None:
+        voice = Mock(spec=discord.VoiceClient)
+        voice.is_connected.return_value = True
+        voice.is_playing.side_effect = [False, True]
+        voice.is_paused.return_value = False
+        source = Mock(spec=discord.AudioSource)
+        file = Mock(spec=Path)
+        tts = Mock(create_audio_source=Mock(return_value=(source, file)))
+        played = await play_tts_on_voice_client(Mock(), voice, tts, "Chào", volume=0.7)
+        self.assertFalse(played)
+        voice.play.assert_not_called()
+        source.cleanup.assert_called_once_with()
+        file.unlink.assert_called_once_with(missing_ok=True)
 
 
 class TextToSpeechTests(unittest.TestCase):

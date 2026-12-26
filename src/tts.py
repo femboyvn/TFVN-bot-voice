@@ -236,8 +236,11 @@ async def play_tts_on_voice_client(
             log.error("TTS playback failed: %s", error)
         bot.loop.call_soon_threadsafe(finished.set)
 
+    started = False
     try:
         # Re-check after synthesis (music may have started meanwhile).
+        if not voice_client.is_connected():
+            return False
         if skip_if_busy and (voice_client.is_playing() or voice_client.is_paused()):
             log.warning("Voice client became busy; skipping TTS")
             return False
@@ -246,6 +249,7 @@ async def play_tts_on_voice_client(
 
             source = TappedAudioSource(source, frame_tap, "tts")
         voice_client.play(source, after=after)
+        started = True
         try:
             await asyncio.wait_for(finished.wait(), timeout=play_timeout)
         except TimeoutError:
@@ -259,6 +263,10 @@ async def play_tts_on_voice_client(
         log.exception("Could not play TTS")
         return False
     finally:
+        if not started:
+            # Discord only owns and cleans the source after play() succeeds.
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(source.cleanup)
         if audio_path is not None:
             with contextlib.suppress(OSError):
                 audio_path.unlink(missing_ok=True)
