@@ -15,7 +15,13 @@ from urllib.parse import urlparse
 
 import discord
 
-from .soundboard import InstantHit, SoundboardEntry, SoundboardError, format_clip_duration
+from .soundboard import (
+    InstantHit,
+    SoundboardEntry,
+    SoundboardError,
+    can_delete_sound,
+    format_clip_duration,
+)
 
 log = logging.getLogger(__name__)
 
@@ -295,16 +301,51 @@ class SoundSearchView(discord.ui.View):
 
 
 class DeleteSoundConfirmation(discord.ui.View):
-    """Short-lived confirm before deleting one saved clip."""
+    """Choose silently and confirm a specific clip in a private message."""
 
-    def __init__(self, picker: SoundboardView, sound_id: str, requester_id: int) -> None:
+    def __init__(
+        self,
+        picker: SoundboardView,
+        entries: Sequence[SoundboardEntry],
+        requester_id: int,
+    ) -> None:
         super().__init__(timeout=DELETE_CONFIRM_TIMEOUT)
         self.picker = picker
-        self.sound_id = sound_id
+        self.entries = {entry.id: entry for entry in entries}
+        self.sound_id = entries[0].id if len(entries) == 1 else None
+        self.confirm.disabled = self.sound_id is None
+        if self.sound_id is not None:
+            self.remove_item(self.choose)
+        else:
+            self.choose.options = [
+                discord.SelectOption(label=entry.name, value=entry.id)
+                for entry in entries
+            ]
         self.requester_id = requester_id
         self.message: object | None = None
         self._decision_lock = asyncio.Lock()
         self._decided = False
+
+    def prompt(self) -> str:
+        if self.sound_id is None:
+            return "Chọn âm thanh cần xóa trên trang này. Bot sẽ không phát âm thanh."
+        name = discord.utils.escape_mentions(
+            discord.utils.escape_markdown(self.entries[self.sound_id].name)
+        )
+        return f"Xóa **{name}** khỏi thư viện máy chủ?"
+
+    @discord.ui.select(placeholder="Chọn âm thanh cần xóa", row=0)
+    async def choose(
+        self, interaction: discord.Interaction, select: discord.ui.Select,
+    ) -> None:
+        sound_id = select.values[0]
+        if self._decided or self.sound_id is not None or sound_id not in self.entries:
+            await _send_ephemeral(interaction, "Lựa chọn này không còn hợp lệ.")
+            return
+        self.sound_id = sound_id
+        self.remove_item(self.choose)
+        self.confirm.disabled = False
+        await interaction.response.edit_message(content=self.prompt(), view=self)
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id == self.requester_id:
@@ -325,13 +366,16 @@ class DeleteSoundConfirmation(discord.ui.View):
             with contextlib.suppress(discord.HTTPException, AttributeError):
                 await self.message.edit(view=self)
 
-    @discord.ui.button(label="Xóa âm thanh", style=discord.ButtonStyle.danger)
+    @discord.ui.button(label="Xóa âm thanh", style=discord.ButtonStyle.danger, row=1)
     async def confirm(
         self,
         interaction: discord.Interaction,
         button: discord.ui.Button,
     ) -> None:
-        if not await self.picker.ensure_access(interaction):
+        if self.sound_id is None:
+            await _send_ephemeral(interaction, "Hãy chọn âm thanh cần xóa.")
+            return
+        if not await self.picker.ensure_access(interaction, connect_if_missing=False):
             return
         if not await self._claim():
             await _send_ephemeral(interaction, "Xác nhận này đã được sử dụng.")
@@ -356,7 +400,7 @@ class DeleteSoundConfirmation(discord.ui.View):
             await interaction.edit_original_response(view=self)
         await interaction.followup.send(message, ephemeral=True)
 
-    @discord.ui.button(label="Hủy", style=discord.ButtonStyle.secondary)
+    @discord.ui.button(label="Hủy", style=discord.ButtonStyle.secondary, row=1)
     async def cancel(
         self,
         interaction: discord.Interaction,
@@ -389,7 +433,6 @@ class SoundboardView(discord.ui.View):
         self.panel_view = panel_view
         self.entries: tuple[SoundboardEntry, ...] = tuple(entries)
         self.page = 0
-        self.selected_id: str | None = None
         self.message: object | None = None
         self._rebuild()
 
@@ -425,10 +468,6 @@ class SoundboardView(discord.ui.View):
 
     async def reload(self) -> None:
         self.entries = await self.actions.ui_list_soundboard(self.guild_id)
-        if self.selected_id and all(
-            entry.id != self.selected_id for entry in self.entries
-        ):
-            self.selected_id = None
         self._rebuild()
 
     async def ensure_access(
@@ -458,7 +497,6 @@ class SoundboardView(discord.ui.View):
     ) -> None:
         if not await self.ensure_access(interaction):
             return
-        self.selected_id = sound_id
         await interaction.response.defer(ephemeral=True)
         message = await self.actions.ui_play_soundboard(
             interaction,
@@ -516,16 +554,24 @@ class SoundboardView(discord.ui.View):
     ) -> None:
         if not await self.ensure_access(interaction, connect_if_missing=False):
             return
-        sound_id = self.selected_id
-        if sound_id is None:
+        permissions = getattr(interaction.user, "guild_permissions", None)
+        entries = [
+            entry for entry in self.page_entries()
+            if can_delete_sound(
+                entry, user_id=interaction.user.id,
+                manage_guild=getattr(permissions, "manage_guild", False),
+            )
+        ]
+        if not entries:
             await _send_ephemeral(
                 interaction,
-                "Chọn một âm thanh trong danh sách trước khi xóa.",
+                "Bạn không có quyền xóa âm thanh nào trên trang này. "
+                "Chỉ người đã thêm hoặc người có quyền Quản lý máy chủ mới được xóa.",
             )
             return
-        view = DeleteSoundConfirmation(self, sound_id, interaction.user.id)
+        view = DeleteSoundConfirmation(self, entries, interaction.user.id)
         await interaction.response.send_message(
-            "Xóa âm thanh đã chọn khỏi thư viện máy chủ?",
+            view.prompt(),
             view=view,
             ephemeral=True,
         )

@@ -129,7 +129,8 @@ The default prefix is `!tfd `, including the trailing space.
    stores an MP3 plus a JSON index on disk, and plays the clip over music with
    the same ducking used for TTS. Anyone in the bound voice room can play;
    only the member who added a clip (or someone with **Manage Server**) can
-   delete it. The library is capped at 40 clips per server. Clips persist
+   delete it. Press **Xóa** to choose a clip from the current page privately and
+   confirm its name without playing it. The library is capped at 40 clips per server. Clips persist
    across bot restarts (unlike in-memory audio settings). Optional Cloudflare
    R2 (`R2_BUCKET` plus access keys) is the durable store; the server keeps a
    local play cache and deletes unused MP3s after `SOUNDBOARD_CACHE_DAYS`

@@ -426,8 +426,9 @@ _COMMAND_DETAILS: dict[str, str] = {
         "trong phòng thoại."
     ),
     "soundboard": (
-        "Thư viện clip theo từng máy chủ, lưu trên đĩa (tối đa 12 giây, 40 clip). "
-        "Phát đè lên nhạc đang chạy, không dừng hàng đợi. "
+        "Dùng `/soundboard` để mở thư viện âm thanh của máy chủ. "
+        "Chọn âm thanh để phát cùng nhạc. Bấm **Xóa** để chọn riêng âm thanh "
+        "muốn xóa trên trang hiện tại mà không cần phát thử. "
         "Dán URL MyInstants, YouTube, tệp âm thanh, hoặc từ khóa MyInstants. "
         "Không dùng được playlist."
     ),
