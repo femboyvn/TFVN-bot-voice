@@ -187,6 +187,8 @@ The picker supports creating and renaming playlists, adding songs from URLs or
 five numbered search results, removing songs, and moving a song by its position.
 Playlist and track lists are paginated. Editing a song from an outdated form is
 rejected and the picker refreshes so a changed position cannot affect another song.
+Switching between personal and server libraries invalidates pending forms,
+search results and delete confirmations from the other library.
 
 **Lưu hàng đợi** creates a new playlist containing the current song followed by
 all waiting songs, in order. **Phát** appends the selected playlist to the shared

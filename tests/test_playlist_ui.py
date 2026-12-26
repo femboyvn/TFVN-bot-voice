@@ -211,3 +211,47 @@ class PlaylistUiTests(unittest.IsolatedAsyncioTestCase):
         await view.toggle_scope.callback(interaction())
         self.actions.ui_list_playlists.assert_awaited_with(1, 10)
         self.assertFalse(view.is_server_library)
+
+    async def test_failed_scope_switch_keeps_the_displayed_library(self) -> None:
+        view = PlaylistView(self.actions, 1, 10, (playlist(),))
+        self.actions.ui_list_playlists.side_effect = PlaylistError("Không tải được.")
+        value = interaction()
+        await view.toggle_scope.callback(value)
+        self.assertIn("Không tải được", value.followup.send.await_args.args[0])
+        self.assertNotIn("view", value.followup.send.await_args.kwargs)
+        self.assertFalse(view.is_server_library)
+        self.assertEqual(view.selected, playlist())
+        self.assertEqual(view.toggle_scope.label, "Máy chủ")
+
+    async def test_switching_library_cancels_pending_personal_actions(self) -> None:
+        view = PlaylistView(self.actions, 1, 10, (playlist(),))
+        save = PlaylistModal(view, "save")
+        save.value._value = "Private"
+        delete = DeletePlaylistConfirmation(view, playlist().id)
+        add = PlaylistModal(view, "add")
+        add.value._value = "song"
+        self.actions.ui_playlist_search.return_value = (
+            SearchResult("Result", "https://youtu.be/test", 60),
+        )
+        search = interaction()
+        await add.on_submit(search)
+        choices = search.followup.send.await_args.kwargs["view"]
+
+        await view.toggle_scope.callback(interaction())
+        for callback in (save.on_submit, delete.confirm.callback, choices.children[0].callback):
+            with self.subTest(callback=callback):
+                value = interaction()
+                await callback(value)
+                self.actions.ui_playlist_action.assert_not_awaited()
+                reply = value.followup.send.await_args or value.response.send_message.await_args
+                self.assertIn("thư viện", reply.args[0])
+
+    async def test_removing_selection_on_page_two_keeps_a_visible_selection(self) -> None:
+        entries = tuple(playlist(i) for i in range(27))
+        view = PlaylistView(self.actions, 1, 10, entries)
+        await view.next_list.callback(interaction())
+        self.actions.ui_list_playlists.return_value = entries[:25] + entries[26:]
+        await view.reload_and_edit(interaction())
+        self.assertEqual(view.selected, entries[26])
+        self.assertEqual(view.page, 1)
+        self.assertTrue(view.children[0].options[0].default)
