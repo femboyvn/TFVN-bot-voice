@@ -13,7 +13,7 @@ import logging
 import math
 import unicodedata
 from dataclasses import dataclass, field, replace
-from typing import Protocol, Sequence
+from typing import Any, Protocol, Sequence
 
 import discord
 
@@ -432,20 +432,20 @@ async def _send_ephemeral(
     view: discord.ui.View | None = None,
     embed: discord.Embed | None = None,
 ) -> object | None:
+    # discord.py expects absent components to be omitted. Passing view=None
+    # to a follow-up webhook raises before the message reaches Discord.
+    options: dict[str, Any] = {}
+    if view is not None:
+        options["view"] = view
+    if embed is not None:
+        options["embed"] = embed
     if interaction.response.is_done():
         return await interaction.followup.send(
-            content,
-            view=view,
-            embed=embed,
-            ephemeral=True,
-            wait=True,
+            content, ephemeral=True, wait=True, **options,
         )
-    await interaction.response.send_message(
-        content,
-        view=view,
-        embed=embed,
-        ephemeral=True,
-    )
+    await interaction.response.send_message(content, ephemeral=True, **options)
+    if view is None:
+        return None
     with contextlib.suppress(discord.HTTPException, AttributeError):
         return await interaction.original_response()
     return None

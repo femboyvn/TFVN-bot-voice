@@ -416,8 +416,6 @@ class InteractionViewTests(unittest.IsolatedAsyncioTestCase):
 
         interaction.response.send_message.assert_awaited_once_with(
             "Vui lòng nhập tên bài hát hoặc URL.",
-            view=None,
-            embed=None,
             ephemeral=True,
         )
         interaction.response.defer.assert_not_awaited()
@@ -984,8 +982,6 @@ class InteractionViewTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(rejected), 1)
         rejected[0].response.send_message.assert_awaited_once_with(
             "Kết quả này đã được sử dụng.",
-            view=None,
-            embed=None,
             ephemeral=True,
         )
         self.assertTrue(all(child.disabled for child in view.children))
