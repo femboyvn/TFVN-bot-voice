@@ -55,6 +55,7 @@ class StopVsLeaveTests(unittest.IsolatedAsyncioTestCase):
             self.playlists,
         )
         self.ctx = AsyncMock()
+        self.ctx.interaction = None
         self.ctx.guild.id = 1
         self.ctx.prefix = "!tfd "
         self.ctx.voice_client = MagicMock()
@@ -1359,6 +1360,57 @@ class StopVsLeaveTests(unittest.IsolatedAsyncioTestCase):
             7,
         )
         self.playlists.save_playback.assert_awaited()
+        self.ctx.send.assert_not_awaited()
+
+    async def test_slash_panels_acknowledge_before_connect_and_link_public_message(
+        self,
+    ) -> None:
+        self.ctx.interaction = MagicMock(spec=discord.Interaction)
+        self.ctx.channel.id = 8
+        self.players.get.return_value = None
+        self.players.get_or_create = AsyncMock(return_value=Mock())
+        panel = MagicMock(jump_url="https://discord.com/channels/1/8/123")
+        self.ctx.channel.send.return_value = panel
+
+        async def connect(ctx, settings):
+            ctx.defer.assert_awaited_once_with(ephemeral=True)
+            return ctx.voice_client
+
+        with patch("src.cogs.music.get_or_connect_voice_client", new=connect):
+            for command in (self.cog.music, self.cog.record):
+                with self.subTest(command=command.name):
+                    self.ctx.reset_mock()
+                    await command.callback(self.cog, self.ctx)
+                    self.ctx.channel.send.assert_awaited_once()
+                    self.ctx.send.assert_awaited_once()
+                    self.assertIn(panel.jump_url, self.ctx.send.await_args.args[0])
+                    self.assertTrue(self.ctx.send.await_args.kwargs["ephemeral"])
+
+    async def test_slash_soundboard_acknowledges_before_opening_shared_picker(
+        self,
+    ) -> None:
+        self.ctx.interaction = MagicMock(spec=discord.Interaction)
+        self.players.get_or_create = AsyncMock(return_value=Mock())
+        self.cog.music_ui.post_panel = AsyncMock()
+
+        async def connect(ctx, settings):
+            ctx.defer.assert_awaited_once_with()
+            return ctx.voice_client
+
+        with patch("src.cogs.music.get_or_connect_voice_client", new=connect):
+            await self.cog.soundboard.callback(self.cog, self.ctx)
+
+        self.ctx.send.assert_awaited_once()
+        self.assertEqual(self.ctx.send.await_args.kwargs["embed"].title, "Bảng âm thanh")
+
+    async def test_slash_music_denial_does_not_send_success_link(self) -> None:
+        self.ctx.interaction = MagicMock(spec=discord.Interaction)
+        self.ctx.author.voice.channel = None
+        await self.cog.music.callback(self.cog, self.ctx)
+        self.ctx.defer.assert_awaited_once_with(ephemeral=True)
+        self.ctx.send.assert_awaited_once()
+        self.assertIn("kênh thoại", self.ctx.send.await_args.args[0])
+        self.ctx.channel.send.assert_not_awaited()
 
     def test_music_soundboard_and_playlist_are_hybrid_commands(self) -> None:
         for command in (self.cog.music, self.cog.soundboard, self.cog.playlist):

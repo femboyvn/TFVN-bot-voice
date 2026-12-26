@@ -177,10 +177,14 @@ class MusicCog(commands.Cog, name="Music"):
         await asyncio.to_thread(self.recordings.purge_local)
         await asyncio.to_thread(self.recordings.purge_remote)
 
-    @commands.hybrid_command(name="record")
+    @commands.hybrid_command(
+        name="record",
+        description="Mở bảng ghi âm trong kênh thoại của bạn. Bấm Bắt đầu để ghi.",
+    )
     @commands.guild_only()
     async def record(self, ctx: commands.Context[Any]) -> None:
         """Join the caller's room and open the shared recording panel."""
+        await ctx.defer(ephemeral=True)
         async with self._operation_lock(ctx.guild.id):
             if not await self._preflight_voice_connection(ctx):
                 return
@@ -191,28 +195,46 @@ class MusicCog(commands.Cog, name="Music"):
             if channel is None:
                 await ctx.send("Đã kết nối nhưng không gắn được kênh thoại.")
                 return
-            await self.recording_ui.post_panel(
+            previous = self.recording_ui.get(ctx.guild.id)
+            panel = await self.recording_ui.post_panel(
                 ctx.channel,
                 ctx.guild.id,
                 channel.id,
                 voice_channel_name=str(getattr(channel, "name", "") or "kênh thoại"),
             )
+        if ctx.interaction is not None or (previous and previous.message is panel):
+            await ctx.send(
+                f"[Mở bảng ghi âm]({panel.jump_url})",
+                ephemeral=ctx.interaction is not None,
+            )
 
-    @commands.hybrid_command()
+    @commands.hybrid_command(
+        description="Vào kênh thoại của bạn và mở bảng điều khiển nhạc dùng chung.",
+    )
     @commands.guild_only()
     async def music(self, ctx: commands.Context[Any]) -> None:
         """Join the caller's room and post its shared music control panel."""
+        # Keep long-lived panels as ordinary channel messages so later edits
+        # still work after the slash interaction token expires.
+        await ctx.defer(ephemeral=True)
         async with self._operation_lock(ctx.guild.id):
-            await self._join_and_post_panel(ctx)
+            posted = await self._join_and_post_panel(ctx)
+        if ctx.interaction is not None and posted is not None:
+            _, panel = posted
+            await ctx.send(f"[Mở bảng điều khiển nhạc]({panel.jump_url})", ephemeral=True)
 
-    @commands.hybrid_command()
+    @commands.hybrid_command(
+        description="Vào kênh thoại của bạn, mở bảng nhạc và bảng âm thanh của máy chủ.",
+    )
     @commands.guild_only()
     async def soundboard(self, ctx: commands.Context[Any]) -> None:
         """Join the caller's room, post the music panel, and open the soundboard."""
+        await ctx.defer()
         async with self._operation_lock(ctx.guild.id):
-            channel_id = await self._join_and_post_panel(ctx)
-            if channel_id is None:
+            posted = await self._join_and_post_panel(ctx)
+            if posted is None:
                 return
+            channel_id, _ = posted
             try:
                 entries = await self.soundboard_service.list(ctx.guild.id)
             except SoundboardError as exc:
@@ -1149,8 +1171,8 @@ class MusicCog(commands.Cog, name="Music"):
     async def _join_and_post_panel(
         self,
         ctx: commands.Context[Any],
-    ) -> int | None:
-        """Connect and post the shared panel. Returns the bound voice channel id."""
+    ) -> tuple[int, discord.Message] | None:
+        """Return the bound voice channel ID and shared panel message."""
         if not await self._preflight_voice_connection(ctx):
             return None
         player = await self.players.get_or_create(ctx.guild)
@@ -1170,7 +1192,7 @@ class MusicCog(commands.Cog, name="Music"):
                 and session.voice_channel_id != channel.id
             ):
                 await self.sessions.stop(ctx.guild.id)
-            await self.music_ui.post_panel(
+            panel = await self.music_ui.post_panel(
                 ctx.channel,
                 ctx.guild.id,
                 channel.id,
@@ -1178,7 +1200,7 @@ class MusicCog(commands.Cog, name="Music"):
             await self._persist_session(
                 ctx.guild.id, channel.id, getattr(ctx.channel, "id", None),
             )
-            return channel.id
+            return channel.id, panel
         finally:
             player.release_activity()
 

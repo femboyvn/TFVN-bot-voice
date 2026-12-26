@@ -4,7 +4,7 @@ A focused Discord voice bot built with `discord.py` and `yt-dlp`. It supports a 
 Discord music-control panel, URL and YouTube-playlist playback, Spotify links,
 YouTube search, per-server queues, pause/resume, previous, timestamp jumps,
 majority vote-skip, track/queue looping, slash aliases (`/music`, `/soundboard`,
-`/playlist`), a **custom soundboard** (MyInstants search, YouTube, or direct clips
+`/playlist`, `/record`), a **custom soundboard** (MyInstants search, YouTube, or direct clips
 saved as MP3), personal and **server playlists**, TTS "now playing" announcements,
 queue restore after restart, and **voice-chat sessions** that join a VC and read
 that channel's text chat aloud (via gTTS).
@@ -14,7 +14,9 @@ Source comments, logs, and this README stay in English.
 
 ## Recording
 
-`!tfd record` joins your voice channel and posts one shared **Ghi âm** panel. It does not start a take by itself. Anyone in that voice channel can press **Bắt đầu** or **Dừng**. People outside the channel cannot.
+`!tfd record` and `/record` join your voice channel and open a shared **Ghi âm** panel.
+The slash command gives you a private link to the panel. A take begins only when
+someone in that voice channel presses **Bắt đầu**. Anyone in the room can press **Dừng**.
 
 A take stores separate time-aligned MP3s: one per person who speaks, plus `music.mp3`, `tts.mp3`, and `soundboard.mp3`. Music is kept at full volume, not the ducked level heard in the call. The panel shows the elapsed time and how many people have spoken. When the take stops, the bot posts a track list in the same text channel and attaches `take.zip` when Discord accepts the file.
 
@@ -85,7 +87,8 @@ The default prefix is `!tfd `, including the trailing space.
 
 ### Shared music panel
 
-1. Join a voice channel and run `!tfd music`.
+1. Join a voice channel and run `!tfd music` or `/music`. The slash command also
+   sends you a private link to the shared panel.
 2. Use **Tìm bài** to enter a search phrase, YouTube URL, Spotify URL, or playlist URL.
    Plain queries show up to five ephemeral numbered results; press the matching
    **1**–**5** button to append one to the queue.

@@ -175,7 +175,7 @@ def _build_overview(prefix: str) -> discord.Embed:
         "Bot nhạc và đọc chat trong kênh thoại.\n\n"
         "**Bắt đầu nhanh**\n"
         f"1. Vào một kênh thoại.\n"
-        f"2. Gõ {music} để bot vào phòng và gửi **bảng điều khiển nhạc**.\n"
+        f"2. Dùng {music} hoặc `/music` để mở **bảng điều khiển nhạc**.\n"
         "3. Bấm **Tìm bài** để tìm bài, dán URL YouTube/Spotify, hoặc playlist.\n\n"
         "Chỉ thành viên trong **đúng kênh thoại** của bot mới dùng được nút "
         "và lệnh điều khiển — kể cả quản trị viên cũng phải vào cùng phòng.\n\n"
@@ -402,6 +402,12 @@ _PAGE_BUILDERS = {
 }
 
 _COMMAND_DETAILS: dict[str, str] = {
+    "record": (
+        "Dùng `/record` để mở bảng ghi âm. Bot chỉ bắt đầu ghi khi một người "
+        "trong kênh thoại bấm **Bắt đầu**. Hãy báo cho mọi người trước khi ghi.\n"
+        "Bấm **Dừng** để lưu. Bot gửi `take.zip` vào kênh văn bản nơi bạn "
+        "bắt đầu ghi."
+    ),
     "playlist": (
         "Không có tham số: mở nút vào thư viện riêng.\n"
         '`playlist create "Nhạc tối"` — tạo danh sách.\n'
@@ -421,7 +427,7 @@ _COMMAND_DETAILS: dict[str, str] = {
         "Mỗi lần nhập URL playlist ngoài xét tối đa 25 bài."
     ),
     "music": (
-        "Chỉ có một bảng hoạt động trên mỗi máy chủ. Mở bảng mới sẽ tắt bảng cũ. "
+        "Dùng `/music` để nhận liên kết riêng đến bảng chung. Mở bảng mới sẽ tắt bảng cũ. "
         "Sau khi bot khởi động lại, bảng và hàng đợi được khôi phục nếu còn người "
         "trong phòng thoại."
     ),
