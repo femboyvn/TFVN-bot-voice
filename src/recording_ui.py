@@ -25,6 +25,7 @@ IDLE_DESCRIPTION = (
     "cùng nhạc, TTS và soundboard."
 )
 RECORDING_REFRESH_SECONDS = 10.0
+RECORDING_PANEL_TOKEN = "tfd_recording_panel_view"
 
 
 class RecordingActions(Protocol):
@@ -145,6 +146,7 @@ class RecordingPanelView(discord.ui.View):
                     "Bảng ghi âm này đã được thay thế hoặc xóa.",
                 )
                 return False
+            interaction.extras[RECORDING_PANEL_TOKEN] = self
         return await self.actions.ui_ensure_panel_access(
             interaction,
             self.guild_id,
@@ -201,6 +203,14 @@ class RecordingPanelManager:
             return None
         return record.destination
 
+    def drop_message(self, message_id: int) -> None:
+        """Forget a deleted panel without interrupting a running take."""
+        for record in self._records.values():
+            if record.message.id == message_id:
+                self._records.pop(record.guild_id)
+                record.view.stop()
+                return
+
     async def post_panel(
         self,
         destination: discord.abc.Messageable,
@@ -229,11 +239,11 @@ class RecordingPanelManager:
                         view=current.view,
                     )
                     return current.message
-                except (discord.HTTPException, discord.NotFound):
+                except discord.NotFound:
+                    self.drop_message(current.message.id)
+                    current = None
+                except (discord.HTTPException, OSError):
                     log.warning("Could not edit the recording panel in guild %s", guild_id)
-                    await self._retire(current)
-            elif current is not None:
-                await self._retire(current)
             view = RecordingPanelView(
                 self.actions,
                 self,
@@ -241,10 +251,14 @@ class RecordingPanelManager:
                 voice_channel_id,
                 state,
             )
-            message = await destination.send(
-                embed=build_recording_embed(state),
-                view=view,
-            )
+            try:
+                message = await destination.send(
+                    embed=build_recording_embed(state),
+                    view=view,
+                )
+            except (discord.HTTPException, OSError):
+                view.stop()
+                raise
             view._registered = True
             self._records[guild_id] = RecordingPanelRecord(
                 guild_id,
@@ -254,9 +268,15 @@ class RecordingPanelManager:
                 message,
                 view,
             )
+            if current is not None:
+                await self._retire(current)
             return message
 
     async def refresh(self, guild_id: int) -> None:
+        async with self._locks.setdefault(guild_id, asyncio.Lock()):
+            await self._refresh(guild_id)
+
+    async def _refresh(self, guild_id: int) -> None:
         record = self._records.get(guild_id)
         if record is None:
             return
@@ -274,7 +294,9 @@ class RecordingPanelManager:
                 embed=build_recording_embed(state),
                 view=record.view,
             )
-        except (discord.HTTPException, discord.NotFound):
+        except discord.NotFound:
+            self.drop_message(record.message.id)
+        except (discord.HTTPException, OSError):
             log.warning("Could not refresh the recording panel in guild %s", guild_id)
 
     async def close(self) -> None:
@@ -283,10 +305,11 @@ class RecordingPanelManager:
         self._records.clear()
 
     async def _retire(self, record: RecordingPanelRecord) -> None:
-        self._records.pop(record.guild_id, None)
+        if self._records.get(record.guild_id) is record:
+            self._records.pop(record.guild_id)
         for child in record.view.children:
             if hasattr(child, "disabled"):
                 child.disabled = True
-        with contextlib.suppress(discord.HTTPException, discord.NotFound):
+        with contextlib.suppress(discord.HTTPException, OSError):
             await record.message.edit(view=record.view)
         record.view.stop()

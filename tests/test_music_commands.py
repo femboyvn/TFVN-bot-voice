@@ -2064,6 +2064,17 @@ class RecordingCommandTests(unittest.IsolatedAsyncioTestCase):
         )
         self.addAsyncCleanup(self.cog.close)
 
+    async def test_disconnected_panel_does_not_prevent_saving(self) -> None:
+        panel = await self.cog.recording_ui.post_panel(
+            self.channel, 1, 7, voice_channel_name=self.voice.name,
+        )
+        panel.edit.side_effect = OSError("Connection reset")
+        await self.cog.ui_start_recording(self.interaction, 1, 7)
+        with self.assertLogs("src.recording_ui", level="WARNING"):
+            result = await self.cog.ui_stop_recording(self.interaction, 1, 7)
+        self.assertEqual(result, "")
+        self.assertIn("file", self.channel.send.await_args.kwargs)
+
     async def test_voice_channel_deletion_finishes_recording_without_music_panel(self) -> None:
         self.cog.sessions.get.return_value = None
         self.cog.sessions.stop = AsyncMock()
@@ -2092,6 +2103,24 @@ class RecordingCommandTests(unittest.IsolatedAsyncioTestCase):
                     self.interaction.user.voice.channel = None
                 self.assertIn("kênh thoại", await pending)
                 self.assertIs(self.cog.recordings.active(1), previous)
+
+    async def test_deleting_panel_while_start_waits_cancels_the_request(self) -> None:
+        self.channel.send.return_value.id = 234
+        await self.cog.recording_ui.post_panel(
+            self.channel, 1, 7, voice_channel_name=self.voice.name,
+        )
+        view = self.cog.recording_ui.get(1).view
+        self.interaction.response.defer = AsyncMock()
+        self.interaction.followup.send = AsyncMock()
+        async with self.cog._operation_lock(1):
+            task = asyncio.create_task(view.start_recording.callback(self.interaction))
+            await asyncio.sleep(0)
+            self.interaction.response.defer.assert_awaited_once()
+            await self.cog.on_raw_message_delete(Mock(guild_id=1, message_id=234))
+        await task
+        self.assertIsNone(self.cog.recordings.active(1))
+        self.client.listen.assert_not_called()
+        self.assertIn("xóa", self.interaction.followup.send.await_args.args[0])
 
     async def test_record_before_music_captures_later_bot_audio(self) -> None:
         result = await self.cog.ui_start_recording(self.interaction, 1, 7)

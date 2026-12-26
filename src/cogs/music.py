@@ -56,6 +56,7 @@ from ..recording_recv import (
     stop_receive,
 )
 from ..recording_ui import (
+    RECORDING_PANEL_TOKEN,
     RecordingPanelManager,
     RecordingPanelState,
     due_for_refresh,
@@ -876,6 +877,7 @@ class MusicCog(commands.Cog, name="Music"):
     ) -> None:
         """Forget a deleted controller without touching guild playback."""
         self.music_ui.drop_message(payload.message_id)
+        self.recording_ui.drop_message(payload.message_id)
 
     @commands.Cog.listener()
     async def on_voice_state_update(
@@ -2086,6 +2088,10 @@ class MusicCog(commands.Cog, name="Music"):
             record = self.music_ui.get(guild_id)
             if record is None or record.view is not expected_panel:
                 return "Bảng điều khiển này đã được thay thế hoặc xóa."
+        if isinstance(extras, dict) and RECORDING_PANEL_TOKEN in extras:
+            recording = self.recording_ui.get(guild_id)
+            if recording is None or recording.view is not extras[RECORDING_PANEL_TOKEN]:
+                return "Bảng ghi âm này đã được thay thế hoặc xóa."
         return same_voice_channel_error(
             guild,
             interaction.user,
