@@ -102,7 +102,56 @@ class SoundboardUiTests(unittest.IsolatedAsyncioTestCase):
         actions.ui_play_soundboard.assert_awaited_once_with(
             interaction, 1, 2, entries[0].id
         )
-        self.assertEqual(view.selected_id, entries[0].id)
+        self.assertTrue(interaction.followup.send.await_args.kwargs["ephemeral"])
+
+    async def test_delete_uses_a_private_choice_without_playing_that_clip(self) -> None:
+        entries = (_entry(1), _entry(2), _entry(3, added_by=20))
+        actions = _Actions(entries)
+        view = SoundboardView(actions, 1, 2, entries)
+        member = self._modal_interaction()
+        member.user.id = 10
+        member.user.guild_permissions.manage_guild = False
+        await view.delete_sound.callback(member)
+        sent = member.response.send_message.await_args
+        self.assertTrue(sent.kwargs["ephemeral"])
+        self.assertIn("view", sent.kwargs)
+        confirmation = sent.kwargs["view"]
+        self.assertTrue(confirmation.confirm.disabled)
+        select = next(c for c in confirmation.children if isinstance(c, discord.ui.Select))
+        self.assertEqual([opt.label for opt in select.options], ["Clip 1", "Clip 2"])
+        select._values = [entries[1].id]
+        member.response.edit_message = AsyncMock()
+        await select.callback(member)
+        self.assertIn("Clip 2", member.response.edit_message.await_args.kwargs["content"])
+        self.assertFalse(confirmation.confirm.disabled)
+        actions.ui_play_soundboard.assert_not_awaited()
+
+        other = self._modal_interaction()
+        other.user.id = 20
+        await view.play_selected(other, entries[2].id)
+        self.assertFalse(await confirmation.interaction_check(other))
+        await confirmation.confirm.callback(member)
+        actions.ui_remove_soundboard.assert_awaited_once_with(
+            member, 1, 2, entries[1].id,
+        )
+
+    async def test_delete_names_the_only_allowed_clip_on_the_current_page(self) -> None:
+        entries = tuple(_entry(i, added_by=20) for i in range(26))
+        view = SoundboardView(_Actions(entries), 1, 2, entries)
+        view.page = 1
+        view._rebuild()
+        member = self._modal_interaction()
+        member.user.id = 10
+        member.user.guild_permissions.manage_guild = False
+        await view.delete_sound.callback(member)
+        denied = member.response.send_message.await_args
+        self.assertNotIn("view", denied.kwargs)
+        self.assertIn("quyền", denied.args[0])
+        member.user.guild_permissions.manage_guild = True
+        await view.delete_sound.callback(member)
+        allowed = member.response.send_message.await_args
+        self.assertIn("Clip 25", allowed.args[0])
+        self.assertFalse(allowed.kwargs["view"].confirm.disabled)
 
     async def test_timeout_disables_children(self) -> None:
         view = SoundboardView(_Actions((_entry(1),)), 1, 2, (_entry(1),))

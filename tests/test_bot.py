@@ -12,6 +12,21 @@ from src.soundboard import DictObjectStore
 
 
 class BotConstructionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_slash_menu_explains_commands_and_playlist_input_in_vietnamese(self) -> None:
+        bot = create_bot(Settings(discord_token="test-token"))
+        await bot.setup_hook()
+        try:
+            for name, hint in (
+                ("music", "nhạc"), ("record", "ghi âm"),
+                ("soundboard", "âm thanh"), ("playlist", "danh sách"),
+            ):
+                command = bot.tree.get_command(name)
+                self.assertIn(hint, command.description.lower())
+            option = bot.tree.get_command("playlist").get_parameter("arguments")
+            self.assertIn("ví dụ", option.description.lower())
+        finally:
+            await bot.close()
+
     async def test_registers_music_commands(self) -> None:
         bot = create_bot(Settings(discord_token="test-token"))
         await bot.setup_hook()

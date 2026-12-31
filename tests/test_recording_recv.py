@@ -5,10 +5,10 @@ from __future__ import annotations
 import tempfile
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from src.recording import RecordingService
-from src.recording_recv import consume_voice_frame, decrypt_inbound_opus
+from src.recording_recv import build_recording_sink, consume_voice_frame, decrypt_inbound_opus
 
 
 class _Decoder:
@@ -37,6 +37,25 @@ def _service(root: str) -> RecordingService:
 
 
 class DecryptTests(unittest.TestCase):
+    def test_sink_separates_interleaved_speakers_and_reconnected_streams(self) -> None:
+        take = Mock(guild_id=1)
+        sink = build_recording_sink(take, lambda: None)
+        first = SimpleNamespace(id=10, bot=False, display_name="Lan")
+        second = SimpleNamespace(id=20, bot=False, display_name="Minh")
+        decoders = [_Decoder(), _Decoder(), _Decoder()]
+        with patch("src.recording_recv._new_decoder", side_effect=decoders):
+            for user, stream, payload in (
+                (first, 101, b"lan1"), (second, 202, b"minh"),
+                (first, 101, b"lan2"), (first, 303, b"lan3"),
+            ):
+                sink.write(user, SimpleNamespace(
+                    opus=payload, packet=SimpleNamespace(ssrc=stream),
+                ))
+        self.assertEqual(
+            [decoder.opus for decoder in decoders],
+            [[b"lan1", b"lan2"], [b"minh"], [b"lan3"]],
+        )
+
     def test_decrypt_is_called_with_the_user_before_decode(self) -> None:
         session = Mock()
         session.ready = True

@@ -129,10 +129,15 @@ class PlaylistSelect(discord.ui.Select["PlaylistView"]):
         view = self.view
         if view is None or not await view.ensure_access(interaction):
             return
-        view.selected_id = self.values[0]
-        view.track_page = 0
+        selected_id = self.values[0]
         await interaction.response.defer()
-        await view.reload_and_edit(interaction)
+        async with view._action_lock:
+            if self not in view.children:
+                await _send_ephemeral(interaction, "Bảng đã thay đổi. Hãy chọn lại.")
+                return
+            view.selected_id = selected_id
+            view.track_page = 0
+            await view.reload_and_edit(interaction)
 
 
 class PlaylistView(_RequesterView):
@@ -171,7 +176,9 @@ class PlaylistView(_RequesterView):
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         return await self.ensure_access(interaction)
 
-    async def ensure_access(self, interaction: discord.Interaction) -> bool:
+    async def ensure_access(
+        self, interaction: discord.Interaction, *, expected_owner_id: int | None = None,
+    ) -> bool:
         if not await super().interaction_check(interaction):
             return False
         if self.is_finished():
@@ -179,6 +186,9 @@ class PlaylistView(_RequesterView):
             return False
         if interaction.guild is None or interaction.guild.id != self.guild_id:
             await _send_ephemeral(interaction, "Danh sách này chỉ dùng trong máy chủ.")
+            return False
+        if expected_owner_id is not None and expected_owner_id != self.library_owner_id:
+            await _send_ephemeral(interaction, "Bạn đã đổi thư viện. Hãy chọn lại thao tác.")
             return False
         if self.panel_view is not None:
             return await self.panel_view.ensure_access(
@@ -188,9 +198,13 @@ class PlaylistView(_RequesterView):
 
     def rebuild(self) -> None:
         self.page = min(self.page, self.page_count - 1)
-        if self.selected is None:
-            self.selected_id = self.entries[0].id if self.entries else None
         selected = self.selected
+        if selected is None:
+            selected = self.entries[self.page * PLAYLIST_PAGE_SIZE] if self.entries else None
+            self.selected_id = selected.id if selected else None
+            self.track_page = 0
+        else:
+            self.page = self.entries.index(selected) // PLAYLIST_PAGE_SIZE
         count = len(selected.tracks) if selected else 0
         self.track_page = min(self.track_page, max(0, (count - 1) // TRACK_PAGE_SIZE))
         self.clear_items()
@@ -246,11 +260,16 @@ class PlaylistView(_RequesterView):
 
     async def reload_and_edit(
         self, interaction: discord.Interaction, *, select_name: str | None = None,
+        switch_to: int | None = None,
     ) -> None:
         try:
             self.entries = await self.actions.ui_list_playlists(
-                self.guild_id, self.library_owner_id,
+                self.guild_id, self.library_owner_id if switch_to is None else switch_to,
             )
+            if switch_to is not None:
+                self.library_owner_id = switch_to
+                self.selected_id = None
+                self.page = self.track_page = 0
             if select_name is not None:
                 name_key = unicodedata.normalize("NFC", select_name).strip().casefold()
                 for index, entry in enumerate(self.entries):
@@ -261,26 +280,31 @@ class PlaylistView(_RequesterView):
                         break
             self.rebuild()
             if self.message is not None:
-                with contextlib.suppress(discord.HTTPException):
-                    await self.message.edit(embed=self.render_embed(), view=self)
+                await self.message.edit(embed=self.render_embed(), view=self)
         except PlaylistError as exc:
             await _send_ephemeral(interaction, str(exc))
+        except discord.HTTPException:
+            # The visible controls might still show a different library.
+            self.stop()
+            await _send_ephemeral(interaction, "Không cập nhật được bảng. Hãy mở lại thư viện.")
 
     async def run_action(
         self, interaction: discord.Interaction, action: str, args: list[str],
-        *, expected_revision: int | None = None,
+        *, expected_revision: int | None = None, owner_id: int | None = None,
     ) -> None:
+        if owner_id is None:
+            owner_id = self.library_owner_id
         if not await self.ensure_access(interaction):
             return
         if not interaction.response.is_done():
             await interaction.response.defer(ephemeral=True)
         async with self._action_lock:
-            if not await self.ensure_access(interaction):
+            if not await self.ensure_access(interaction, expected_owner_id=owner_id):
                 return
             message = await self.actions.ui_playlist_action(
                 interaction, self.guild_id, action, args, self.voice_channel_id,
                 expected_revision=expected_revision,
-                owner_id=self.library_owner_id,
+                owner_id=owner_id,
             )
             await self.reload_and_edit(
                 interaction,
@@ -337,14 +361,11 @@ class PlaylistView(_RequesterView):
     ) -> None:
         if not await self.ensure_access(interaction):
             return
+        target = self.requester_id if self.is_server_library else SERVER_OWNER_ID
         await interaction.response.defer()
-        self.library_owner_id = (
-            self.requester_id if self.is_server_library else SERVER_OWNER_ID
-        )
-        self.selected_id = None
-        self.page = 0
-        self.track_page = 0
-        await self.reload_and_edit(interaction)
+        async with self._action_lock:
+            if await self.ensure_access(interaction):
+                await self.reload_and_edit(interaction, switch_to=target)
 
     @discord.ui.button(label="Thêm bài", style=discord.ButtonStyle.success, row=2)
     async def add_track(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
@@ -403,6 +424,7 @@ class PlaylistModal(discord.ui.Modal):
         super().__init__(title=titles[action], timeout=VIEW_TIMEOUT)
         self.picker = picker
         self.action = action
+        self.owner_id = picker.library_owner_id
         self.ref = picker.selected_id
         self.revision = picker.selected.revision if picker.selected else None
         is_name = action in {"create", "save", "rename"}
@@ -418,7 +440,7 @@ class PlaylistModal(discord.ui.Modal):
             self.add_item(self.destination)
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
-        if not await self.picker.ensure_access(interaction):
+        if not await self.picker.ensure_access(interaction, expected_owner_id=self.owner_id):
             return
         value = str(self.value).strip()
         if self.action == "add" and not (
@@ -429,13 +451,15 @@ class PlaylistModal(discord.ui.Modal):
                 results = await self.picker.actions.ui_playlist_search(
                     interaction, self.picker.guild_id, self.ref or "", value,
                     self.picker.voice_channel_id,
-                    owner_id=self.picker.library_owner_id,
+                    owner_id=self.owner_id,
                 )
             except (PlaylistError, MediaExtractionError) as exc:
                 await _send_ephemeral(interaction, str(exc))
                 return
             if not results:
                 await _send_ephemeral(interaction, "Không tìm thấy kết quả.")
+                return
+            if not await self.picker.ensure_access(interaction, expected_owner_id=self.owner_id):
                 return
             view = PlaylistSearchView(self.picker, self.ref or "", results)
             view.message = await _send_ephemeral(
@@ -447,7 +471,7 @@ class PlaylistModal(discord.ui.Modal):
         if self.action == "move":
             args.append(str(self.destination).strip())
         await self.picker.run_action(
-            interaction, self.action, args,
+            interaction, self.action, args, owner_id=self.owner_id,
             expected_revision=self.revision if self.action in {"remove", "move"} else None,
         )
 
@@ -459,6 +483,7 @@ class PlaylistSearchView(_RequesterView):
         super().__init__(picker.requester_id, timeout=VIEW_TIMEOUT)
         self.picker = picker
         self.ref = ref
+        self.owner_id = picker.library_owner_id
         self.results = results[:5]
         self._used = False
         for index, result in enumerate(self.results, 1):
@@ -475,7 +500,9 @@ class PlaylistSearchView(_RequesterView):
                 self._used = True
                 _disable(self)
                 self.stop()
-                await self.picker.run_action(interaction, "add", [self.ref, url])
+                await self.picker.run_action(
+                    interaction, "add", [self.ref, url], owner_id=self.owner_id,
+                )
                 if self.message is not None:
                     with contextlib.suppress(discord.HTTPException):
                         await self.message.edit(view=self)
@@ -494,6 +521,7 @@ class DeletePlaylistConfirmation(_RequesterView):
         super().__init__(picker.requester_id, timeout=30)
         self.picker = picker
         self.ref = ref
+        self.owner_id = picker.library_owner_id
         self._used = False
 
     @discord.ui.button(label="Xóa danh sách", style=discord.ButtonStyle.danger)
@@ -505,7 +533,7 @@ class DeletePlaylistConfirmation(_RequesterView):
         self._used = True
         self.stop()
         _disable(self)
-        await self.picker.run_action(interaction, "delete", [self.ref])
+        await self.picker.run_action(interaction, "delete", [self.ref], owner_id=self.owner_id)
         if self.message is not None:
             with contextlib.suppress(discord.HTTPException):
                 await self.message.edit(view=self)

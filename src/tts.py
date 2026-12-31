@@ -12,12 +12,13 @@ import logging
 import os
 import tempfile
 from collections.abc import Callable
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
 
 import discord
 
 from .tts_normalize import TTSNormalizeError
+from .voice import stop_playback
 
 log = logging.getLogger(__name__)
 
@@ -29,6 +30,9 @@ TTS_FFMPEG_OPTIONS: dict[str, str] = {
 # Base cap for short clips; longer text gets a scaled timeout (see helper below).
 TTS_PLAYBACK_TIMEOUT = 90.0
 TTS_PLAYBACK_TIMEOUT_MAX = 300.0
+# gTTS defaults to waiting forever, which would stall every later chat line.
+# Bound connection setup and waiting for response data per HTTP request.
+GTTS_REQUEST_TIMEOUT = (5.0, 15.0)
 
 
 def tts_playback_timeout(text: str) -> float:
@@ -77,7 +81,7 @@ def _gtts_synthesize(text: str, dest: Path, *, lang: str) -> None:
     """Write MP3 speech for *text* to *dest* using Google Translate TTS."""
     from gtts import gTTS
 
-    gTTS(text=text, lang=lang).save(str(dest))
+    gTTS(text=text, lang=lang, timeout=GTTS_REQUEST_TIMEOUT).save(str(dest))
 
 
 class TextToSpeech:
@@ -189,6 +193,41 @@ class TextToSpeech:
         _gtts_synthesize(text, dest, lang=self.lang)
 
 
+def _discard_speech(source: discord.AudioSource, path: Path) -> None:
+    with contextlib.suppress(Exception):
+        source.cleanup()
+    with contextlib.suppress(OSError):
+        path.unlink(missing_ok=True)
+
+
+def _discard_late_speech(
+    work: asyncio.Future[tuple[discord.AudioSource, Path]],
+) -> None:
+    if work.cancelled() or work.exception() is not None:
+        return
+    source, path = work.result()
+    try:
+        work.get_loop().run_in_executor(None, _discard_speech, source, path)
+    except RuntimeError:
+        # The executor may already be shutting down with the bot.
+        _discard_speech(source, path)
+
+
+async def prepare_speech_source(
+    tts: TextToSpeech, text: str, *, volume: float
+) -> tuple[discord.AudioSource, Path]:
+    """Keep ownership of a late FFmpeg source if its reader leaves mid-request."""
+    work = asyncio.get_running_loop().run_in_executor(
+        None, partial(tts.create_audio_source, text, volume=volume)
+    )
+    try:
+        return await asyncio.shield(work)
+    except asyncio.CancelledError:
+        # Cancelling the waiter cannot stop a running synthesis thread.
+        work.add_done_callback(_discard_late_speech)
+        raise
+
+
 async def play_tts_on_voice_client(
     bot: discord.Client,
     voice_client: discord.VoiceClient,
@@ -216,11 +255,7 @@ async def play_tts_on_voice_client(
 
     audio_path: Path | None = None
     try:
-        source, audio_path = await asyncio.to_thread(
-            tts.create_audio_source,
-            text,
-            volume=volume,
-        )
+        source, audio_path = await prepare_speech_source(tts, text, volume=volume)
     except TTSError as exc:
         log.warning("TTS synthesis skipped: %s", exc)
         return False
@@ -235,8 +270,11 @@ async def play_tts_on_voice_client(
             log.error("TTS playback failed: %s", error)
         bot.loop.call_soon_threadsafe(finished.set)
 
+    started = False
     try:
         # Re-check after synthesis (music may have started meanwhile).
+        if not voice_client.is_connected():
+            return False
         if skip_if_busy and (voice_client.is_playing() or voice_client.is_paused()):
             log.warning("Voice client became busy; skipping TTS")
             return False
@@ -245,12 +283,13 @@ async def play_tts_on_voice_client(
 
             source = TappedAudioSource(source, frame_tap, "tts")
         voice_client.play(source, after=after)
+        started = True
         try:
             await asyncio.wait_for(finished.wait(), timeout=play_timeout)
         except TimeoutError:
             log.warning("TTS playback timed out after %.1fs", play_timeout)
             if voice_client.is_playing():
-                voice_client.stop()
+                stop_playback(voice_client)
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(finished.wait(), timeout=2.0)
         return True
@@ -258,6 +297,10 @@ async def play_tts_on_voice_client(
         log.exception("Could not play TTS")
         return False
     finally:
+        if not started:
+            # Discord only owns and cleans the source after play() succeeds.
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(source.cleanup)
         if audio_path is not None:
             with contextlib.suppress(OSError):
                 audio_path.unlink(missing_ok=True)

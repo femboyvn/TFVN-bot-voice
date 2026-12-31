@@ -2,18 +2,22 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import threading
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import discord
+import requests
 
 from src.tts import (
     TTSError,
     TextToSpeech,
     normalize_tts_language,
     now_playing_speech,
+    play_tts_on_voice_client,
 )
 from src.tts_normalize import TeencodeNormalizer
 
@@ -43,6 +47,54 @@ class NowPlayingSpeechTests(unittest.TestCase):
 
     def test_falls_back_for_blank_title(self) -> None:
         self.assertEqual(now_playing_speech("   "), "Đang phát Không có tiêu đề")
+
+
+class SpeechPlaybackTests(unittest.IsolatedAsyncioTestCase):
+    async def test_cancel_while_synthesizing_discards_late_audio(self) -> None:
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        released = threading.Event()
+        cleaned = asyncio.Event()
+        source = Mock(spec=discord.AudioSource)
+        path = Mock(spec=Path)
+        path.unlink.side_effect = lambda **kw: loop.call_soon_threadsafe(cleaned.set)
+
+        def synthesize(text: str, *, volume: float) -> tuple[discord.AudioSource, Path]:
+            loop.call_soon_threadsafe(started.set)
+            released.wait(timeout=3)
+            return source, path
+
+        voice = Mock(spec=discord.VoiceClient)
+        voice.is_connected.return_value = True
+        voice.is_playing.return_value = voice.is_paused.return_value = False
+        task = asyncio.create_task(play_tts_on_voice_client(
+            Mock(), voice, Mock(create_audio_source=synthesize), "Chào", volume=0.7
+        ))
+        try:
+            await asyncio.wait_for(started.wait(), 1)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 1)
+        finally:
+            released.set()
+        await asyncio.wait_for(cleaned.wait(), 1)
+        voice.play.assert_not_called()
+        source.cleanup.assert_called_once_with()
+        path.unlink.assert_called_once_with(missing_ok=True)
+
+    async def test_busy_after_synthesis_closes_unused_source_and_removes_file(self) -> None:
+        voice = Mock(spec=discord.VoiceClient)
+        voice.is_connected.return_value = True
+        voice.is_playing.side_effect = [False, True]
+        voice.is_paused.return_value = False
+        source = Mock(spec=discord.AudioSource)
+        file = Mock(spec=Path)
+        tts = Mock(create_audio_source=Mock(return_value=(source, file)))
+        played = await play_tts_on_voice_client(Mock(), voice, tts, "Chào", volume=0.7)
+        self.assertFalse(played)
+        voice.play.assert_not_called()
+        source.cleanup.assert_called_once_with()
+        file.unlink.assert_called_once_with(missing_ok=True)
 
 
 class TextToSpeechTests(unittest.TestCase):
@@ -270,11 +322,22 @@ class TTSLanguageTests(unittest.TestCase):
 class TextToSpeechDefaultBackendTests(unittest.TestCase):
     """Drive the real default synthesizer entry (gTTS) with a stubbed gTTS class."""
 
+    def test_stalled_gtts_request_has_connect_and_read_timeouts(self) -> None:
+        with patch(
+            "requests.Session.send", side_effect=requests.exceptions.ReadTimeout()
+        ) as send:
+            with self.assertRaises(TTSError):
+                TextToSpeech(lang="vi").synthesize("Xin chào")
+        connect_timeout, read_timeout = send.call_args.kwargs["timeout"]
+        self.assertGreater(connect_timeout, 0)
+        self.assertGreater(read_timeout, 0)
+        self.assertLess(connect_timeout + read_timeout, 30)
+
     def test_default_path_calls_gtts_save(self) -> None:
         saved: list[str] = []
 
         class FakeGTTS:
-            def __init__(self, text: str, lang: str) -> None:
+            def __init__(self, text: str, lang: str, **kwargs: object) -> None:
                 self.text = text
                 self.lang = lang
 

@@ -63,6 +63,7 @@ class HelpCopyTests(unittest.TestCase):
             "Tua đến",
             "Hàng đợi",
             "Xóa hàng đợi",
+            "Danh sách phát",
             "Dừng",
             "Đọc tên bài",
             "Đọc tin nhắn",
@@ -78,6 +79,17 @@ class HelpCopyTests(unittest.TestCase):
         self.assertIn("lặp cả hàng đợi", values)
         for field in embed.fields:
             self.assertLessEqual(len(field.value), 1024)
+
+    def test_help_explains_slash_panels_and_recording_delivery(self) -> None:
+        for name in ("music", "playlist", "soundboard", "record"):
+            with self.subTest(command=name):
+                embed = build_command_help_embed(name, "!bot ")
+                details = "\n".join(field.value for field in embed.fields)
+                self.assertIn(f"/{name}", details)
+                if name == "record":
+                    self.assertIn("Bắt đầu", details)
+                    self.assertIn("take.zip", details)
+                    self.assertIn("kênh văn bản", details)
 
     def test_commands_page_lists_every_documented_command(self) -> None:
         embed = build_help_embed("commands", "!tfd ")

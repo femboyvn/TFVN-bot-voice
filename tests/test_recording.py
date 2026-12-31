@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import shutil
 import struct
+import subprocess
 import tempfile
 import time
 import unittest
@@ -23,6 +25,7 @@ from src.recording import (
     TrackEntry,
     TrackWriter,
     completion_message,
+    join_mp3_parts,
     start_ffmpeg_encoder,
 )
 from src.soundboard import S3ObjectStore
@@ -91,6 +94,26 @@ class _BrokenEncoder(MemoryEncoder):
 
 
 class TrackWriterTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("ffmpeg"), "FFmpeg is required to decode MP3s")
+    def test_joined_mp3s_keep_the_sample_count_across_uneven_chunks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            parts = []
+            frames = (24, 25, 25, 1)
+            for i, count in enumerate(frames):
+                path = folder / f"part-{i}.mp3"
+                encoder = start_ffmpeg_encoder(path, "128k")
+                encoder.write(_tone(1000) * count)
+                encoder.close()
+                parts.append(path)
+            dest = folder / "tts.mp3"
+            join_mp3_parts(parts, dest)
+            decoded = subprocess.check_output(
+                ["ffmpeg", "-v", "error", "-i", str(dest), "-f", "s16le", "pipe:1"],
+                timeout=10,
+            )
+            self.assertEqual(len(decoded), sum(frames) * MONO_FRAME_BYTES)
+
     def test_index_five_is_preceded_by_silence(self) -> None:
         encoders: list[MemoryEncoder] = []
         with tempfile.TemporaryDirectory() as tmp:
@@ -366,6 +389,31 @@ class SyncAndRetentionTests(unittest.TestCase):
         self.assertIn("Đã đồng bộ lên R2.", text)
         self.assertIn("https://example.test/take.zip", text)
 
+    def test_large_recording_summary_preserves_the_download_link(self) -> None:
+        url = "https://example.test/recording.zip?signature=" + "x" * 1610
+        text = completion_message(
+            tuple(
+                TrackEntry("speaker", f"user-{i}.mp3", i, f"User {i} " + "*" * 24)
+                for i in range(100)
+            ),
+            600, r2_synced=True, r2_error=False, presigned_url=url,
+            attached=False, too_large=True, recovered=True, closed_chunks=40,
+        )
+        self.assertLessEqual(len(text), 2000)
+        self.assertIn("100", text)
+        self.assertIn("40 đoạn", text)
+        self.assertIn(url, text)
+
+    def test_oversized_download_link_is_never_truncated(self) -> None:
+        text = completion_message(
+            (), 90, r2_synced=True, r2_error=False,
+            presigned_url="https://example.test/" + "x" * 2000,
+            attached=False, too_large=True,
+        )
+        self.assertLessEqual(len(text), 2000)
+        self.assertNotIn("https://", text)
+        self.assertIn("quản trị viên", text)
+
     def test_recovered_message_names_closed_chunks(self) -> None:
         text = completion_message(
             (TrackEntry("music", "music.mp3", None, "nhạc"),),
@@ -449,7 +497,6 @@ class ChunkRecoveryTests(unittest.TestCase):
                 time.sleep(0.01)
             else:
                 self.fail("sealed chunks were not published")
-            take._finalized = True
             take._stop.set()
             take._thread.join(timeout=2)
             self.assertFalse(take._thread.is_alive())
@@ -473,6 +520,33 @@ class ChunkRecoveryTests(unittest.TestCase):
             self.assertNotIn("music.part-00009.partial", names)
             self.assertEqual(len(service.recover_local()), 1)
             service.mark_reported(finished)
+            self.assertEqual(service.recover_local(), [])
+
+    def test_interrupted_zip_can_be_rebuilt_from_completed_stems(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            service = self._service(tmp, chunk_frames=750)
+            take = service.start(
+                guild_id=3, voice_channel_id=4, text_channel_id=5,
+                starter_id=6, voice_channel_name="Phòng",
+            )
+            take.submit_speaker(6, "Lan", _tone(60), index=99)
+            with patch.object(zipfile.ZipFile, "write", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    service.stop(3)
+                self.assertFalse((take.directory / "take.zip").exists())
+                with self.assertLogs("src.recording", level="ERROR"):
+                    self.assertEqual(service.recover_local(), [])
+                self.assertFalse((take.directory / "take.zip").exists())
+
+            recovered, = service.recover_local()
+            self.assertTrue(recovered.recovered)
+            self.assertEqual(recovered.duration_seconds, 2.0)
+            self.assertEqual(recovered.text_channel_id, 5)
+            self.assertIn("Lan", [t.display_name for t in recovered.tracks])
+            with zipfile.ZipFile(recovered.zip_path) as archive:
+                self.assertIsNone(archive.testzip())
+                self.assertIn("user-6.mp3", archive.namelist())
+            service.mark_reported(recovered)
             self.assertEqual(service.recover_local(), [])
 
     def test_wall_clock_seals_a_short_chunk(self) -> None:

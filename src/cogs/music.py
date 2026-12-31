@@ -10,6 +10,7 @@ import contextlib
 import logging
 import shlex
 import time
+from collections import deque
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
@@ -20,6 +21,7 @@ import discord
 from discord.ext import commands
 
 from ..config import Settings
+from ..help_ui import COMMAND_HELP, normalize_help_prefix
 from ..media import (
     MediaBatch,
     MediaExtractionError,
@@ -34,6 +36,7 @@ from ..music_ui import (
     AddInputResult,
     AudioSettingsValidationError,
     MusicPanelManager,
+    chat_reading_at_click,
     format_audio_settings,
     format_panel_bump_interval,
     parse_name_announce,
@@ -45,6 +48,7 @@ from ..recording import (
     RecordingError,
     RecordingService,
     SyncResult,
+    Take,
     TakeTap,
     completion_message,
 )
@@ -55,6 +59,7 @@ from ..recording_recv import (
     stop_receive,
 )
 from ..recording_ui import (
+    RECORDING_PANEL_TOKEN,
     RecordingPanelManager,
     RecordingPanelState,
     due_for_refresh,
@@ -74,7 +79,12 @@ from ..playlists import (
     PlaylistStore,
     SavedPlaylist,
 )
-from ..session import SessionManager, voice_event_announcement
+from ..session import (
+    DEFAULT_SPEECH_QUEUE_MAX,
+    SessionManager,
+    VoiceSession,
+    voice_event_announcement,
+)
 from ..soundboard import (
     InstantHit,
     S3ObjectStore,
@@ -161,8 +171,10 @@ class MusicCog(commands.Cog, name="Music"):
         self.recording_ui = RecordingPanelManager(self)
         self._recovered_takes: tuple[FinishedTake, ...] = ()
         self._recording_watches: dict[int, asyncio.Task[None]] = {}
+        self._recording_exports: dict[int, asyncio.Task[str]] = {}
         self._recording_announcements: set[asyncio.Task[None]] = set()
         self._operation_locks: dict[int, asyncio.Lock] = {}
+        self._joining_chats: dict[tuple[int, int], deque[discord.Message]] = {}
         self._join_announce_tasks: set[asyncio.Task[None]] = set()
         self._restored = False
         self._restoring = False
@@ -176,10 +188,14 @@ class MusicCog(commands.Cog, name="Music"):
         await asyncio.to_thread(self.recordings.purge_local)
         await asyncio.to_thread(self.recordings.purge_remote)
 
-    @commands.hybrid_command(name="record")
+    @commands.hybrid_command(
+        name="record",
+        description="Mở bảng ghi âm trong kênh thoại của bạn. Bấm Bắt đầu để ghi.",
+    )
     @commands.guild_only()
     async def record(self, ctx: commands.Context[Any]) -> None:
         """Join the caller's room and open the shared recording panel."""
+        await ctx.defer(ephemeral=True)
         async with self._operation_lock(ctx.guild.id):
             if not await self._preflight_voice_connection(ctx):
                 return
@@ -190,28 +206,46 @@ class MusicCog(commands.Cog, name="Music"):
             if channel is None:
                 await ctx.send("Đã kết nối nhưng không gắn được kênh thoại.")
                 return
-            await self.recording_ui.post_panel(
+            previous = self.recording_ui.get(ctx.guild.id)
+            panel = await self.recording_ui.post_panel(
                 ctx.channel,
                 ctx.guild.id,
                 channel.id,
                 voice_channel_name=str(getattr(channel, "name", "") or "kênh thoại"),
             )
+        if ctx.interaction is not None or (previous and previous.message is panel):
+            await ctx.send(
+                f"[Mở bảng ghi âm]({panel.jump_url})",
+                ephemeral=ctx.interaction is not None,
+            )
 
-    @commands.hybrid_command()
+    @commands.hybrid_command(
+        description="Vào kênh thoại của bạn và mở bảng điều khiển nhạc dùng chung.",
+    )
     @commands.guild_only()
     async def music(self, ctx: commands.Context[Any]) -> None:
         """Join the caller's room and post its shared music control panel."""
+        # Keep long-lived panels as ordinary channel messages so later edits
+        # still work after the slash interaction token expires.
+        await ctx.defer(ephemeral=True)
         async with self._operation_lock(ctx.guild.id):
-            await self._join_and_post_panel(ctx)
+            posted = await self._join_and_post_panel(ctx)
+        if ctx.interaction is not None and posted is not None:
+            _, panel = posted
+            await ctx.send(f"[Mở bảng điều khiển nhạc]({panel.jump_url})", ephemeral=True)
 
-    @commands.hybrid_command()
+    @commands.hybrid_command(
+        description="Vào kênh thoại của bạn, mở bảng nhạc và bảng âm thanh của máy chủ.",
+    )
     @commands.guild_only()
     async def soundboard(self, ctx: commands.Context[Any]) -> None:
         """Join the caller's room, post the music panel, and open the soundboard."""
+        await ctx.defer()
         async with self._operation_lock(ctx.guild.id):
-            channel_id = await self._join_and_post_panel(ctx)
-            if channel_id is None:
+            posted = await self._join_and_post_panel(ctx)
+            if posted is None:
                 return
+            channel_id, _ = posted
             try:
                 entries = await self.soundboard_service.list(ctx.guild.id)
             except SoundboardError as exc:
@@ -221,12 +255,43 @@ class MusicCog(commands.Cog, name="Music"):
         message = await ctx.send(embed=view.render_embed(), view=view)
         view.message = message
 
+    async def _require_chat_tts(self, ctx: commands.Context[Any]) -> bool:
+        if self.settings.tts_enabled:
+            return True
+        await ctx.send(
+            "TTS đang tắt nên bot không thể đọc tin nhắn. "
+            f"Dùng `{ctx.prefix}music` để mở bảng điều khiển nhạc."
+        )
+        return False
+
     @commands.command()
     @commands.guild_only()
     async def join(self, ctx: commands.Context[Any]) -> None:
         """Join the caller's voice channel and monitor that channel's text chat via TTS."""
+        if not await self._require_chat_tts(ctx):
+            return
         async with self._operation_lock(ctx.guild.id):
-            voice_client = await self._connect_for_context(ctx)
+            # Discord can deliver chat while the voice handshake is still running.
+            # Keep only this attempt's new messages, scoped to the requested room.
+            room_id = getattr(member_voice_channel(ctx.author), "id", None)
+            key = (ctx.guild.id, room_id)
+            pending: deque[discord.Message] = deque(maxlen=DEFAULT_SPEECH_QUEUE_MAX)
+            if room_id is not None:
+                self._joining_chats[key] = pending
+            try:
+                # A late disconnect event may have left the reader waiting on
+                # the previous client's playback callback. Never carry its
+                # queue across a new voice connection.
+                existing = self.sessions.get(ctx.guild.id)
+                if (
+                    room_id is not None
+                    and existing is not None
+                    and live_voice_channel_id(ctx.guild) != existing.voice_channel_id
+                ):
+                    await self.sessions.stop(ctx.guild.id)
+                voice_client = await self._connect_for_context(ctx)
+            finally:
+                self._joining_chats.pop(key, None)
             if voice_client is None:
                 return
 
@@ -241,20 +306,29 @@ class MusicCog(commands.Cog, name="Music"):
 
             already = self.sessions.is_active(ctx.guild.id)
             session = self.sessions.start(ctx.guild, channel)
-            action = "Đang trong phiên" if already else "Đã vào"
+            if channel.id == room_id:
+                for message in pending:
+                    self._offer_chat_message(session, message)
+            status = "Đọc tin nhắn đang bật" if already else "Đã bật đọc tin nhắn"
             await self.music_ui.refresh(ctx.guild.id)
         await ctx.send(
-            f"{action}: đang theo dõi chat của **{discord.utils.escape_markdown(session.voice_channel_name)}**. "
-            "Tin nhắn tại đó sẽ được đọc bằng TTS. Dùng "
-            f"`{ctx.prefix}leave` để thoát."
+            f"{status}. Bot đang theo dõi chat của kênh thoại <#{channel.id}>. "
+            f"Dùng `{ctx.prefix}leave` để thoát."
         )
 
-    @commands.hybrid_command(name="playlist")
+    @commands.hybrid_command(
+        name="playlist",
+        description="Xem, chỉnh sửa hoặc phát danh sách cá nhân và danh sách chung của máy chủ.",
+    )
+    @discord.app_commands.describe(
+        arguments='Để trống để mở thư viện hoặc nhập lệnh, ví dụ play "Nhạc tối" hay server list.',
+    )
     @commands.guild_only()
     async def playlist(
         self, ctx: commands.Context[Any], *, arguments: str = "",
     ) -> None:
         """Manage personal or server playlists; quote names containing spaces."""
+        await ctx.defer(ephemeral=True)
         try:
             args = shlex.split(arguments)
         except ValueError:
@@ -269,12 +343,17 @@ class MusicCog(commands.Cog, name="Music"):
             if action in {"list", "show"}:
                 if action == "show" and not args:
                     raise PlaylistError("Hãy nhập tên danh sách cần xem.")
-                from ..playlist_ui import PlaylistLauncher
+                from ..playlist_ui import PlaylistLauncher, open_playlist_picker
 
+                ref = " ".join(args) if action == "show" else ""
+                if ctx.interaction is not None:
+                    await open_playlist_picker(
+                        self, ctx.interaction, ctx.guild.id, ref=ref, owner_id=owner_id,
+                    )
+                    return
                 view = PlaylistLauncher(
                     self, ctx.guild.id, ctx.author.id,
-                    ref=" ".join(args) if action == "show" else "",
-                    server=server,
+                    ref=ref, server=server,
                 )
                 view.message = await ctx.send(
                     "Bấm để mở danh sách chung của máy chủ." if server
@@ -320,7 +399,11 @@ class MusicCog(commands.Cog, name="Music"):
                     )
         except (PlaylistError, MediaExtractionError) as exc:
             message = str(exc)
-        await ctx.send(message, allowed_mentions=discord.AllowedMentions.none())
+        await ctx.send(
+            message,
+            allowed_mentions=discord.AllowedMentions.none(),
+            ephemeral=ctx.interaction is not None,
+        )
 
     @staticmethod
     def _is_administrator(user: object) -> bool:
@@ -511,6 +594,8 @@ class MusicCog(commands.Cog, name="Music"):
         the same person says the name only on the first line. The value is
         also stored in the panel settings form and reused by later sessions.
         """
+        if not await self._require_chat_tts(ctx):
+            return
         async with self._operation_lock(ctx.guild.id):
             session = self.sessions.get(ctx.guild.id)
             if session is None or not session.active:
@@ -824,6 +909,7 @@ class MusicCog(commands.Cog, name="Music"):
     ) -> None:
         """Forget a deleted controller without touching guild playback."""
         self.music_ui.drop_message(payload.message_id)
+        self.recording_ui.drop_message(payload.message_id)
 
     @commands.Cog.listener()
     async def on_voice_state_update(
@@ -846,13 +932,24 @@ class MusicCog(commands.Cog, name="Music"):
             return
         async with self._operation_lock(guild.id):
             if after_id is not None:
+                # A newer join or move can finish while we wait for the lock.
+                # Trust the latest room when the gateway and client agree.
+                current_id = getattr(member_voice_channel(member), "id", None)
+                if (
+                    current_id is not None
+                    and current_id != after_id
+                    and current_id == live_voice_channel_id(guild)
+                ):
+                    if current_id == before_id:
+                        return
+                    after_id = current_id
                 take = self.recordings.active(guild.id)
                 if (
                     take is not None
                     and isinstance(before_id, int)
                     and take.voice_channel_id == before_id
                 ):
-                    await self._finish_take(guild.id)
+                    self._begin_take_export(guild.id)
                 session = self.sessions.get(guild.id)
                 if (
                     session is not None
@@ -909,7 +1006,9 @@ class MusicCog(commands.Cog, name="Music"):
             record.voice_channel_id == previous_channel_id
             or getattr(record.destination, "id", None) == previous_channel_id
         )
-        if require_binding and not session_bound and not panel_bound:
+        take = self.recordings.active(guild.id)
+        recording_bound = take is not None and take.voice_channel_id == previous_channel_id
+        if require_binding and not (session_bound or panel_bound or recording_bound):
             return
 
         await self._stop_all_and_disconnect(
@@ -929,10 +1028,17 @@ class MusicCog(commands.Cog, name="Music"):
         if not self.settings.tts_enabled:
             return
 
+        pending = self._joining_chats.get((message.guild.id, message.channel.id))
+        if pending is not None:
+            pending.append(message)
+            return
+
         session = self.sessions.get(message.guild.id)
         if session is None or not session.active:
             return
+        self._offer_chat_message(session, message)
 
+    def _offer_chat_message(self, session: VoiceSession, message: discord.Message) -> None:
         # Prefer clean_content so mentions are readable speech.
         content = message.clean_content or message.content or ""
         author = getattr(message.author, "display_name", None) or str(message.author)
@@ -1120,7 +1226,7 @@ class MusicCog(commands.Cog, name="Music"):
 
     async def _stop_after_failed_rejoin(self, guild: discord.Guild) -> None:
         """Retire music and chat reading after a rejoin attempt has given up."""
-        await self._finish_take(guild.id)
+        self._begin_take_export(guild.id)
         await self.players.remove(guild.id, disconnect=False)
         await self.sessions.stop(guild.id)
         with contextlib.suppress(PlaylistError):
@@ -1148,8 +1254,8 @@ class MusicCog(commands.Cog, name="Music"):
     async def _join_and_post_panel(
         self,
         ctx: commands.Context[Any],
-    ) -> int | None:
-        """Connect and post the shared panel. Returns the bound voice channel id."""
+    ) -> tuple[int, discord.Message] | None:
+        """Return the bound voice channel ID and shared panel message."""
         if not await self._preflight_voice_connection(ctx):
             return None
         player = await self.players.get_or_create(ctx.guild)
@@ -1169,7 +1275,7 @@ class MusicCog(commands.Cog, name="Music"):
                 and session.voice_channel_id != channel.id
             ):
                 await self.sessions.stop(ctx.guild.id)
-            await self.music_ui.post_panel(
+            panel = await self.music_ui.post_panel(
                 ctx.channel,
                 ctx.guild.id,
                 channel.id,
@@ -1177,7 +1283,7 @@ class MusicCog(commands.Cog, name="Music"):
             await self._persist_session(
                 ctx.guild.id, channel.id, getattr(ctx.channel, "id", None),
             )
-            return channel.id
+            return channel.id, panel
         finally:
             player.release_activity()
 
@@ -1608,16 +1714,34 @@ class MusicCog(commands.Cog, name="Music"):
             count = player.shuffle_queue()
         return f"Đã xáo trộn {count} bài đang chờ." if count else "Hàng đợi trống."
 
+    def _queue_edit_error(
+        self,
+        interaction: discord.Interaction,
+        guild_id: int,
+        voice_channel_id: int,
+        expected_queue: tuple[QueuedTrack, ...],
+    ) -> str | None:
+        """Validate the displayed order under the lock before editing by position."""
+        error = self._interaction_access_error(interaction, guild_id, voice_channel_id)
+        if error:
+            return error
+        snapshot = self.ui_snapshot(guild_id)
+        if snapshot is None or snapshot.queued != expected_queue:
+            return "Hàng đợi đã thay đổi. Hãy kiểm tra lại danh sách rồi thử lại."
+        return None
+
     async def ui_remove_queued(
         self,
         interaction: discord.Interaction,
         guild_id: int,
         voice_channel_id: int,
         position: int,
+        *,
+        expected_queue: tuple[QueuedTrack, ...],
     ) -> str:
         async with self._operation_lock(guild_id):
-            error = self._interaction_access_error(
-                interaction, guild_id, voice_channel_id,
+            error = self._queue_edit_error(
+                interaction, guild_id, voice_channel_id, expected_queue,
             )
             if error:
                 return error
@@ -1635,10 +1759,12 @@ class MusicCog(commands.Cog, name="Music"):
         voice_channel_id: int,
         position: int,
         destination: int,
+        *,
+        expected_queue: tuple[QueuedTrack, ...],
     ) -> str:
         async with self._operation_lock(guild_id):
-            error = self._interaction_access_error(
-                interaction, guild_id, voice_channel_id,
+            error = self._queue_edit_error(
+                interaction, guild_id, voice_channel_id, expected_queue,
             )
             if error:
                 return error
@@ -1674,12 +1800,12 @@ class MusicCog(commands.Cog, name="Music"):
         interaction: discord.Interaction,
         guild_id: int,
         voice_channel_id: int,
+        *,
+        expected_queue: tuple[QueuedTrack, ...],
     ) -> str:
         async with self._operation_lock(guild_id):
-            error = self._interaction_access_error(
-                interaction,
-                guild_id,
-                voice_channel_id,
+            error = self._queue_edit_error(
+                interaction, guild_id, voice_channel_id, expected_queue,
             )
             if error:
                 return error
@@ -1763,10 +1889,13 @@ class MusicCog(commands.Cog, name="Music"):
                 return "Bảng điều khiển này không còn hợp lệ."
 
             session = self.sessions.get(guild_id)
-            if session is not None and session.active:
-                if session.voice_channel_id != voice_channel_id:
-                    return "Bảng điều khiển này không còn gắn với phiên chat TTS."
-
+            active = session is not None and session.active
+            if active and session.voice_channel_id != voice_channel_id:
+                return "Bảng điều khiển này không còn gắn với phiên chat TTS."
+            displayed = chat_reading_at_click(interaction)
+            if displayed is not None and displayed != active:
+                return "Đọc tin nhắn đang bật." if active else "Đọc tin nhắn đang tắt."
+            if active:
                 player = self.players.get(guild_id)
                 music_pending = False
                 if player is not None:
@@ -1910,9 +2039,17 @@ class MusicCog(commands.Cog, name="Music"):
                         "Thời gian đưa bảng lên phải là 0 hoặc số phút "
                         "từ 1 đến 1440."
                     )
-            if not self.settings.tts_enabled:
-                current = self.players.audio_settings(guild_id)
-                settings = replace(current, music_volume=settings.music_volume)
+            # Only merge fields editable in the form. A member may have
+            # changed the separate toggles since the form was opened.
+            current = self.players.audio_settings(guild_id)
+            settings = replace(
+                current,
+                music_volume=settings.music_volume,
+                duck_level=settings.duck_level if self.settings.tts_enabled else current.duck_level,
+                tts_language=(
+                    settings.tts_language if self.settings.tts_enabled else current.tts_language
+                ),
+            )
             try:
                 applied = self.players.set_audio_settings(guild_id, settings)
             except (TypeError, ValueError):
@@ -1928,7 +2065,8 @@ class MusicCog(commands.Cog, name="Music"):
                     panel_bump_minutes,
                 )
 
-        message = f"Đã cập nhật cài đặt: {format_audio_settings(applied)}."
+        summary = format_audio_settings(applied, tts_available=self.settings.tts_enabled)
+        message = f"Đã cập nhật cài đặt: {summary}."
         if panel_bump_minutes is not None:
             message += (
                 " Tự đưa bảng lên: "
@@ -2003,6 +2141,10 @@ class MusicCog(commands.Cog, name="Music"):
             record = self.music_ui.get(guild_id)
             if record is None or record.view is not expected_panel:
                 return "Bảng điều khiển này đã được thay thế hoặc xóa."
+        if isinstance(extras, dict) and RECORDING_PANEL_TOKEN in extras:
+            recording = self.recording_ui.get(guild_id)
+            if recording is None or recording.view is not extras[RECORDING_PANEL_TOKEN]:
+                return "Bảng ghi âm này đã được thay thế hoặc xóa."
         return same_voice_channel_error(
             guild,
             interaction.user,
@@ -2023,7 +2165,9 @@ class MusicCog(commands.Cog, name="Music"):
     def ui_recording_state(self, guild_id: int) -> RecordingPanelState:
         take = self.recordings.active(guild_id)
         if take is None:
-            return RecordingPanelState(False, 0.0, 0, "")
+            return RecordingPanelState(
+                False, 0.0, 0, "", saving=guild_id in self._recording_exports,
+            )
         return RecordingPanelState(
             True,
             take.elapsed(),
@@ -2051,17 +2195,22 @@ class MusicCog(commands.Cog, name="Music"):
         guild_id: int,
         voice_channel_id: int,
     ) -> str:
+        guild = interaction.guild
+        error = self._interaction_access_error(interaction, guild_id, voice_channel_id)
+        if error:
+            return error
+        if guild_id in self._recording_exports:
+            return "Bot đang lưu bản ghi trước. Hãy đợi bảng ghi âm cập nhật."
         if self.recordings.active(guild_id) is not None:
             return "Kênh này đang được ghi."
-        guild = interaction.guild
-        if guild is None or guild.id != guild_id:
-            return "Bảng điều khiển này không còn hợp lệ."
+        # Recording may be the first action in this room. Later music, TTS,
+        # and clips must all use the same tapped player.
+        player = await self.players.get_or_create(guild)
+        error = self._interaction_access_error(interaction, guild_id, voice_channel_id)
+        if error:
+            return error
         voice_client = guild.voice_client
-        if not voice_client_is_live(guild, voice_client):
-            return "Bot chưa kết nối kênh thoại."
         channel = getattr(voice_client, "channel", None)
-        if getattr(channel, "id", None) != voice_channel_id:
-            return "Bot đang ở kênh thoại khác. Hãy vào cùng kênh để điều khiển."
         channel_name = str(getattr(channel, "name", "") or "kênh thoại")
         text_channel_id = getattr(interaction.channel, "id", None)
         starter_id = getattr(interaction.user, "id", None)
@@ -2075,6 +2224,12 @@ class MusicCog(commands.Cog, name="Music"):
             )
         except RecordingBusy:
             return "Kênh này đang được ghi."
+        except (OSError, RecordingError):
+            log.exception("Could not create recording in guild %s", guild_id)
+            return (
+                "Không thể bắt đầu ghi âm. Hãy nhờ quản trị viên kiểm tra "
+                "dung lượng và quyền ghi của bot."
+            )
         try:
             sink = build_recording_sink(take, lambda: dave_session_of(voice_client))
             start_receive(voice_client, sink)
@@ -2085,9 +2240,7 @@ class MusicCog(commands.Cog, name="Music"):
             log.exception("Could not listen in guild %s", guild_id)
             self.recordings.abort(guild_id)
             return "Không nhận được tiếng từ kênh thoại."
-        player = self.players.get(guild_id)
-        if player is not None and hasattr(player, "set_frame_tap"):
-            player.set_frame_tap(TakeTap(take))
+        player.set_frame_tap(TakeTap(take))
         self._schedule_recording_watch(guild_id)
         if getattr(self.settings, "tts_enabled", False) is True:
             self._schedule_recording_announcement(guild)
@@ -2100,13 +2253,17 @@ class MusicCog(commands.Cog, name="Music"):
         voice_channel_id: int,
     ) -> str:
         async with self._operation_lock(guild_id):
+            error = self._interaction_access_error(interaction, guild_id, voice_channel_id)
+            if error:
+                return error
             take = self.recordings.active(guild_id)
             if take is None:
                 return "Chưa có bản ghi nào đang chạy."
             if take.voice_channel_id != voice_channel_id:
                 return "Bảng điều khiển này không còn gắn với bản ghi."
-            await self._finish_take(guild_id)
-        return ""
+            export = self._begin_take_export(guild_id)
+        # Discord may cancel the button callback while FFmpeg or R2 is busy.
+        return await asyncio.shield(export) if export is not None else ""
 
     def _schedule_recording_watch(self, guild_id: int) -> None:
         existing = self._recording_watches.get(guild_id)
@@ -2172,7 +2329,8 @@ class MusicCog(commands.Cog, name="Music"):
                     return
                 if take.limit_hit.is_set() or take.elapsed() >= self.recordings.max_seconds:
                     async with self._operation_lock(guild_id):
-                        await self._finish_take(guild_id)
+                        if self.recordings.active(guild_id) is take:
+                            self._begin_take_export(guild_id)
                     return
                 speakers = take.speaker_count
                 now = time.monotonic()
@@ -2188,38 +2346,52 @@ class MusicCog(commands.Cog, name="Music"):
         except asyncio.CancelledError:
             return
 
-    async def _finish_take(self, guild_id: int) -> None:
-        """Finalize the open take, reset the panel, and post the zip or R2 line."""
-        if self.recordings.active(guild_id) is None:
-            await self.recording_ui.refresh(guild_id)
-            return
+    def _begin_take_export(self, guild_id: int) -> asyncio.Task[str] | None:
+        """Detach under the room lock, then save without blocking voice controls."""
+        take = self.recordings.detach(guild_id)
+        if take is None:
+            return None
         guild = self.bot.get_guild(guild_id) if hasattr(self.bot, "get_guild") else None
         voice_client = getattr(guild, "voice_client", None) if guild is not None else None
         if voice_client is not None:
             stop_receive(voice_client)
         player = self.players.get(guild_id)
-        if player is not None and hasattr(player, "set_frame_tap"):
+        if player is not None:
             player.set_frame_tap(None)
         current = asyncio.current_task()
         watch = self._recording_watches.get(guild_id)
         if watch is not None and watch is not current:
             watch.cancel()
         self._recording_watches.pop(guild_id, None)
+        export = asyncio.create_task(
+            self._export_take(guild, take), name=f"record-export-{guild_id}",
+        )
+        self._recording_exports[guild_id] = export
+        return export
+
+    async def _export_take(self, guild: discord.Guild | None, take: Take) -> str:
+        """Keep the panel in its saving state until the result is delivered."""
+        guild_id = take.guild_id
         try:
-            finished = await asyncio.to_thread(self.recordings.stop, guild_id)
+            await self.recording_ui.refresh(guild_id)
+            finished = await asyncio.to_thread(take.finalize)
+            try:
+                synced = await asyncio.to_thread(self.recordings.sync, finished)
+            except Exception:
+                log.exception("Could not sync recording in guild %s", guild_id)
+                synced = SyncResult(synced=False, error=True, url=None)
+            if not await self._send_take_result(guild, guild_id, finished, synced):
+                return (
+                    "Đã lưu bản ghi nhưng không gửi được vào kênh ban đầu. "
+                    "Hãy liên hệ quản trị viên để lấy bản ghi."
+                )
+            return ""
         except Exception:
             log.exception("Could not finalize recording in guild %s", guild_id)
+            return "Không tạo được tệp bản ghi. Hãy báo cho quản trị viên."
+        finally:
+            self._recording_exports.pop(guild_id, None)
             await self.recording_ui.refresh(guild_id)
-            return
-        await self.recording_ui.refresh(guild_id)
-        if finished is None:
-            return
-        try:
-            synced = await asyncio.to_thread(self.recordings.sync, finished)
-        except Exception:
-            log.exception("Could not sync recording in guild %s", guild_id)
-            synced = SyncResult(synced=False, error=True, url=None)
-        await self._send_take_result(guild, guild_id, finished, synced)
 
     async def _publish_recovered_recordings(self) -> None:
         """Post takes that were assembled from chunks after a crash."""
@@ -2246,48 +2418,60 @@ class MusicCog(commands.Cog, name="Music"):
         self,
         guild: discord.Guild | None,
         guild_id: int,
-        finished: object,
-        synced: object,
-    ) -> None:
-        if not isinstance(finished, FinishedTake) or not isinstance(synced, SyncResult):
-            return
+        finished: FinishedTake,
+        synced: SyncResult,
+    ) -> bool:
+        # Reopening a panel must never redirect a take or a recovery report.
+        if finished.text_channel_id is None:
+            return False
         destination = self.recording_ui.destination(guild_id)
-        if destination is None and isinstance(finished.text_channel_id, int):
+        if getattr(destination, "id", None) != finished.text_channel_id:
             destination = await self._recording_channel(finished.text_channel_id)
         if destination is None:
-            return
+            return False
         limit = 25 * 1024 * 1024
         raw_limit = getattr(guild, "filesize_limit", None) if guild is not None else None
         if isinstance(raw_limit, int) and not isinstance(raw_limit, bool) and raw_limit > 0:
             limit = raw_limit
         try:
-            size = finished.zip_path.stat().st_size
+            too_large = finished.zip_path.stat().st_size > limit
         except OSError:
-            size = limit + 1
-        attached = size <= limit
-        too_large = not attached
-        text = completion_message(
-            finished.tracks,
-            finished.duration_seconds,
-            r2_synced=synced.synced,
-            r2_error=synced.error,
-            presigned_url=synced.url if too_large else None,
-            attached=attached,
-            too_large=too_large,
-            recovered=finished.recovered,
-            closed_chunks=finished.closed_chunks,
-        )
-        file = discord.File(finished.zip_path, filename="take.zip") if attached else None
-        try:
-            if file is None:
-                await destination.send(text)
-            else:
-                await destination.send(text, file=file)
-        except (discord.HTTPException, OSError):
-            log.exception("Could not post the recording result in guild %s", guild_id)
-            return
+            too_large = False
+
+        def summary(*, attached: bool) -> str:
+            return completion_message(
+                finished.tracks,
+                finished.duration_seconds,
+                r2_synced=synced.synced,
+                r2_error=synced.error,
+                presigned_url=synced.url,
+                attached=attached,
+                too_large=too_large,
+                recovered=finished.recovered,
+                closed_chunks=finished.closed_chunks,
+                missing_tracks=finished.missing_tracks,
+            )
+
+        mentions = discord.AllowedMentions.none()
+        attached = False
+        if not too_large:
+            try:
+                with contextlib.closing(discord.File(finished.zip_path)) as file:
+                    await destination.send(
+                        summary(attached=True), file=file, allowed_mentions=mentions,
+                    )
+                attached = True
+            except (discord.HTTPException, OSError):
+                log.warning("Could not attach recording in guild %s", guild_id)
+        if not attached:
+            try:
+                await destination.send(summary(attached=False), allowed_mentions=mentions)
+            except (discord.HTTPException, OSError):
+                log.exception("Could not post the recording result in guild %s", guild_id)
+                return False
         if finished.recovered:
             await asyncio.to_thread(self.recordings.mark_reported, finished)
+        return True
 
     async def _recording_channel(
         self,
@@ -2306,8 +2490,9 @@ class MusicCog(commands.Cog, name="Music"):
     async def close(self) -> None:
         for guild_id in self.recordings.active_ids():
             async with self._operation_lock(guild_id):
-                with contextlib.suppress(Exception):
-                    await self._finish_take(guild_id)
+                self._begin_take_export(guild_id)
+        if self._recording_exports:
+            await asyncio.gather(*self._recording_exports.values(), return_exceptions=True)
         for task in list(self._recording_announcements):
             task.cancel()
         if self._recording_announcements:
@@ -2422,6 +2607,7 @@ class MusicCog(commands.Cog, name="Music"):
             name,
             volume=self.settings.default_volume,
             skip_if_busy=True,
+            frame_tap=player.frame_tap if player is not None else None,
         )
 
     def _voice_client_channel_missing(self, guild: discord.Guild) -> bool:
@@ -2522,7 +2708,7 @@ class MusicCog(commands.Cog, name="Music"):
         force: bool = False,
     ) -> tuple[bool, bool, bool]:
         """Stop music and chat reading, then leave the captured voice client."""
-        await self._finish_take(guild.id)
+        self._begin_take_export(guild.id)
         voice_client = guild.voice_client
         had_player = await self.players.remove(guild.id, disconnect=False)
         had_session = await self.sessions.stop(guild.id)
@@ -2555,19 +2741,33 @@ class MusicCog(commands.Cog, name="Music"):
         ctx: commands.Context[Any],
         error: commands.CommandError,
     ) -> None:
-        if isinstance(error, commands.MissingRequiredArgument):
-            await ctx.send(
-                f"Thiếu `{error.param.name}`. Dùng `{ctx.prefix}help {ctx.command}`."
-            )
+        if isinstance(error, commands.UserInputError):
+            prefix = normalize_help_prefix(ctx.prefix)
+            name = str(ctx.command)
+            usage = COMMAND_HELP.get(name, ("", ""))[0]
+            hint = f"{prefix}{name} {usage}" if usage else f"{prefix}help {name}"
+            if isinstance(error, commands.MissingRequiredArgument):
+                await ctx.send(f"Bạn chưa nhập đủ thông tin. Dùng `{hint}`.")
+            elif isinstance(error, commands.ArgumentParsingError):
+                await ctx.send(f"Hãy kiểm tra dấu ngoặc kép. Dùng `{hint}`.")
+            else:
+                await ctx.send(f"Thông tin chưa hợp lệ. Dùng `{hint}`.")
             return
         if isinstance(error, commands.NoPrivateMessage):
             await ctx.send("Lệnh này chỉ dùng được trong máy chủ.")
             return
 
         original = getattr(error, "original", error)
+        if isinstance(original, discord.Forbidden):
+            log.warning("Discord denied permission for command %s", ctx.command)
+            await ctx.send(
+                "Bot thiếu quyền. Hãy nhờ quản trị viên kiểm tra quyền gửi tin nhắn, "
+                "nhúng liên kết và kết nối kênh thoại của bot."
+            )
+            return
         log.error(
             "Command %s failed",
             ctx.command,
             exc_info=(type(original), original, original.__traceback__),
         )
-        await ctx.send("Lệnh thất bại. Kiểm tra log của bot.")
+        await ctx.send("Không thực hiện được lệnh. Hãy thử lại sau ít phút.")

@@ -12,13 +12,14 @@ import contextlib
 import logging
 import math
 import unicodedata
+import weakref
 from dataclasses import dataclass, field, replace
-from typing import Protocol, Sequence
+from typing import Any, Protocol, Sequence
 
 import discord
 
 from .help_ui import HelpMenuView, normalize_help_prefix
-from .media import SearchResult, format_duration, parse_jump_timestamp
+from .media import QueuedTrack, SearchResult, format_duration, parse_jump_timestamp
 from .player import GuildAudioSettings, PlaybackState, PlayerSnapshot
 from .soundboard import SoundboardEntry
 from .playlists import SavedPlaylist
@@ -134,8 +135,10 @@ def _on_off(enabled: bool) -> str:
     return "Bật" if enabled else "Tắt"
 
 
-def format_audio_settings(settings: GuildAudioSettings) -> str:
+def format_audio_settings(settings: GuildAudioSettings, *, tts_available: bool = True) -> str:
     """Render shared audio settings for embeds and confirmations."""
+    if not tts_available:
+        return f"Nhạc: {_format_percentage(settings.music_volume)}% · TTS: Tắt"
     return (
         f"Nhạc: {_format_percentage(settings.music_volume)}% · "
         f"Nhạc còn lại khi TTS: {_format_percentage(settings.duck_level)}% · "
@@ -255,6 +258,8 @@ class MusicUIActions(Protocol):
         guild_id: int,
         voice_channel_id: int,
         position: int,
+        *,
+        expected_queue: tuple[QueuedTrack, ...],
     ) -> str: ...
 
     async def ui_move_queued(
@@ -264,6 +269,8 @@ class MusicUIActions(Protocol):
         voice_channel_id: int,
         position: int,
         destination: int,
+        *,
+        expected_queue: tuple[QueuedTrack, ...],
     ) -> str: ...
 
     async def ui_jump(
@@ -275,7 +282,8 @@ class MusicUIActions(Protocol):
     ) -> str: ...
 
     async def ui_clear_queue(
-        self, interaction: discord.Interaction, guild_id: int, voice_channel_id: int
+        self, interaction: discord.Interaction, guild_id: int, voice_channel_id: int,
+        *, expected_queue: tuple[QueuedTrack, ...],
     ) -> str: ...
 
     async def ui_stop(
@@ -379,6 +387,8 @@ def build_music_embed(
     snapshot: PlayerSnapshot | None,
     audio_settings: GuildAudioSettings | None = None,
     panel_bump_minutes: int | None = None,
+    *,
+    tts_available: bool = True,
 ) -> discord.Embed:
     """Render the public panel state from an immutable player snapshot."""
     state = snapshot.state if snapshot is not None else PlaybackState.IDLE
@@ -410,7 +420,7 @@ def build_music_embed(
     if audio_settings is not None:
         embed.add_field(
             name="Cài đặt âm thanh",
-            value=format_audio_settings(audio_settings),
+            value=format_audio_settings(audio_settings, tts_available=tts_available),
             inline=False,
         )
     if panel_bump_minutes is not None:
@@ -432,20 +442,20 @@ async def _send_ephemeral(
     view: discord.ui.View | None = None,
     embed: discord.Embed | None = None,
 ) -> object | None:
+    # discord.py expects absent components to be omitted. Passing view=None
+    # to a follow-up webhook raises before the message reaches Discord.
+    options: dict[str, Any] = {}
+    if view is not None:
+        options["view"] = view
+    if embed is not None:
+        options["embed"] = embed
     if interaction.response.is_done():
         return await interaction.followup.send(
-            content,
-            view=view,
-            embed=embed,
-            ephemeral=True,
-            wait=True,
+            content, ephemeral=True, wait=True, **options,
         )
-    await interaction.response.send_message(
-        content,
-        view=view,
-        embed=embed,
-        ephemeral=True,
-    )
+    await interaction.response.send_message(content, ephemeral=True, **options)
+    if view is None:
+        return None
     with contextlib.suppress(discord.HTTPException, AttributeError):
         return await interaction.original_response()
     return None
@@ -817,7 +827,7 @@ class QueuePaginatorView(_RequesterView):
     def __init__(
         self,
         requester_id: int,
-        queued: Sequence[object],
+        queued: Sequence[QueuedTrack],
         *,
         panel_view: MusicPanelView | None = None,
     ) -> None:
@@ -917,9 +927,7 @@ class QueueEditModal(discord.ui.Modal):
     """1-based waiting-track index editor."""
 
     position = discord.ui.TextInput(label="Số thứ tự bài chờ", max_length=4)
-    destination = discord.ui.TextInput(
-        label="Vị trí mới (chỉ khi đổi chỗ)", required=False, max_length=4,
-    )
+    destination = discord.ui.TextInput(label="Vị trí mới", max_length=4)
 
     def __init__(self, queue_view: QueuePaginatorView, action: str) -> None:
         super().__init__(
@@ -927,6 +935,7 @@ class QueueEditModal(discord.ui.Modal):
             timeout=SEARCH_VIEW_TIMEOUT,
         )
         self.queue_view = queue_view
+        self.expected_queue = queue_view.queued
         self.action = action
         if action == "remove":
             self.remove_item(self.destination)
@@ -947,10 +956,12 @@ class QueueEditModal(discord.ui.Modal):
         if self.action == "remove":
             message = await view.actions.ui_remove_queued(
                 interaction, view.guild_id, view.voice_channel_id, position,
+                expected_queue=self.expected_queue,
             )
         else:
             message = await view.actions.ui_move_queued(
                 interaction, view.guild_id, view.voice_channel_id, position, destination,
+                expected_queue=self.expected_queue,
             )
         await self.queue_view._refresh_from_snapshot(interaction)
         await interaction.followup.send(message, ephemeral=True)
@@ -962,6 +973,8 @@ class ClearQueueConfirmation(_RequesterView):
     def __init__(self, panel_view: MusicPanelView, requester_id: int) -> None:
         super().__init__(requester_id, timeout=CLEAR_CONFIRM_TIMEOUT)
         self.panel_view = panel_view
+        snapshot = panel_view.actions.ui_snapshot(panel_view.guild_id)
+        self.expected_queue = snapshot.queued if snapshot is not None else ()
         self._decision_lock = asyncio.Lock()
         self._decided = False
 
@@ -984,7 +997,8 @@ class ClearQueueConfirmation(_RequesterView):
         _disable(self)
         await interaction.response.defer(ephemeral=True)
         message = await view.actions.ui_clear_queue(
-            interaction, view.guild_id, view.voice_channel_id
+            interaction, view.guild_id, view.voice_channel_id,
+            expected_queue=self.expected_queue,
         )
         with contextlib.suppress(discord.HTTPException):
             await interaction.edit_original_response(view=self)
@@ -1005,29 +1019,54 @@ def _toggle_label(title: str, enabled: bool) -> str:
     return f"{title}: {_on_off(enabled)}"
 
 
+def chat_reading_at_click(interaction: discord.Interaction) -> bool | None:
+    """Read the clicked button from Discord's snapshot, even during a refresh."""
+    data = getattr(interaction, "data", None)
+    if not isinstance(data, dict) or not data.get("custom_id"):
+        return None
+    if interaction.message is None:
+        return None
+    for row in interaction.message.components:
+        for component in getattr(row, "children", ()):
+            if getattr(component, "custom_id", None) == data["custom_id"]:
+                if component.style == discord.ButtonStyle.success:
+                    return True
+                if component.style == discord.ButtonStyle.secondary:
+                    return False
+    return None
+
+
 class AudioSettingsMenuView(_RequesterView):
     """Private on/off controls opened from the music panel."""
 
     def __init__(self, panel: MusicPanelView, requester_id: int) -> None:
         super().__init__(requester_id, timeout=SEARCH_VIEW_TIMEOUT)
         self.panel = panel
+        self._edit_lock = asyncio.Lock()
+        self._rendered_settings: tuple[GuildAudioSettings, bool, bool, bool] | None = None
         self.sync()
 
-    def sync(self) -> None:
+    def sync(self) -> bool:
         actions = self.panel.actions
         guild_id = self.panel.guild_id
         settings = actions.ui_audio_settings(guild_id)
         tts_available = actions.ui_tts_available()
+        title_reading = actions.ui_title_reading_enabled(guild_id)
+        chat_reading = actions.ui_chat_reading_enabled(guild_id)
+        state = (settings, tts_available, title_reading, chat_reading)
+        if self._rendered_settings == state:
+            return False
+        self._rendered_settings = state
         self._set_toggle(
             self.read_song_title,
             "Đọc tên bài hát",
-            actions.ui_title_reading_enabled(guild_id),
+            title_reading,
             tts_available,
         )
         self._set_toggle(
             self.read_chat,
             "Đọc tin nhắn",
-            actions.ui_chat_reading_enabled(guild_id),
+            chat_reading,
             tts_available,
         )
         self._set_toggle(
@@ -1060,6 +1099,25 @@ class AudioSettingsMenuView(_RequesterView):
             settings.announce_mute,
             tts_available,
         )
+        return True
+
+    async def refresh(self) -> None:
+        """Keep an open menu current when a command or another member changes it."""
+        async with self._edit_lock:
+            if self.message is None or self.is_finished() or self.panel.is_finished():
+                return
+            if not self.sync():
+                return
+            try:
+                # A previous confirmation can now contradict the button labels.
+                await self.message.edit(content=None, embed=self.render_embed(), view=self)
+            except (discord.NotFound, discord.Forbidden):
+                self.stop()
+            except (discord.HTTPException, OSError):
+                self._rendered_settings = None
+                log.warning(
+                    "Could not refresh audio settings in guild %s", self.panel.guild_id
+                )
 
     @staticmethod
     def _set_toggle(
@@ -1068,6 +1126,7 @@ class AudioSettingsMenuView(_RequesterView):
         enabled: bool,
         tts_available: bool,
     ) -> None:
+        enabled = enabled and tts_available
         button.label = _toggle_label(title, enabled)
         button.style = (
             discord.ButtonStyle.success
@@ -1077,6 +1136,15 @@ class AudioSettingsMenuView(_RequesterView):
         button.disabled = not tts_available
 
     def render_embed(self) -> discord.Embed:
+        if not self.panel.actions.ui_tts_available():
+            return discord.Embed(
+                title="Cài đặt âm thanh",
+                description=(
+                    "TTS đang bị tắt. Bạn vẫn có thể chỉnh âm lượng nhạc "
+                    "và thời gian tự đưa bảng lên."
+                ),
+                color=discord.Color.blurple(),
+            )
         return discord.Embed(
             title="Cài đặt âm thanh",
             description=(
@@ -1116,12 +1184,13 @@ class AudioSettingsMenuView(_RequesterView):
                 panel.voice_channel_id,
                 kind,
             )
-        self.sync()
-        await interaction.edit_original_response(
-            content=message,
-            embed=self.render_embed(),
-            view=self,
-        )
+        async with self._edit_lock:
+            self.sync()
+            await interaction.edit_original_response(
+                content=message,
+                embed=self.render_embed(),
+                view=self,
+            )
         await panel.manager.refresh(panel.guild_id)
 
     @discord.ui.button(label="Đọc tên bài hát: Bật", style=discord.ButtonStyle.success, row=0)
@@ -1243,7 +1312,12 @@ class MusicPanelView(discord.ui.View):
         self.guild_id = guild_id
         self.voice_channel_id = voice_channel_id
         self._registered = False
+        self._settings_menus: weakref.WeakSet[AudioSettingsMenuView] = weakref.WeakSet()
         self.sync(snapshot)
+
+    async def refresh_settings_menus(self) -> None:
+        if self._settings_menus:
+            await asyncio.gather(*(menu.refresh() for menu in self._settings_menus))
 
     def sync(self, snapshot: PlayerSnapshot | None) -> None:
         state = snapshot.state if snapshot is not None else PlaybackState.IDLE
@@ -1471,6 +1545,9 @@ class MusicPanelView(discord.ui.View):
             embed=view.render_embed(),
         )
         view.message = message
+        self._settings_menus.add(view)
+        # The session can change while Discord is sending the menu.
+        await view.refresh()
 
     @discord.ui.button(
         label="Rời",
@@ -1551,7 +1628,7 @@ class MusicPanelView(discord.ui.View):
         )
         view.message = message
 
-    @discord.ui.button(label="My Playlist", emoji="🎵", row=3)
+    @discord.ui.button(label="Danh sách phát", emoji="🎵", row=3)
     async def open_playlists(
         self, interaction: discord.Interaction, button: discord.ui.Button,
     ) -> None:
@@ -1629,6 +1706,17 @@ class MusicPanelManager:
     def get(self, guild_id: int) -> MusicPanelRecord | None:
         return self.registry.get(guild_id)
 
+    def _panel_embed(
+        self, guild_id: int, voice_channel_id: int, snapshot: PlayerSnapshot | None,
+    ) -> discord.Embed:
+        return build_music_embed(
+            voice_channel_id,
+            snapshot,
+            self.actions.ui_audio_settings(guild_id),
+            self.bump_interval_minutes(guild_id),
+            tts_available=self.actions.ui_tts_available(),
+        )
+
     def bump_interval_minutes(self, guild_id: int) -> int:
         """Return the process-lifetime repost interval; zero means disabled."""
         return self._bump_intervals.get(guild_id, 0)
@@ -1653,20 +1741,16 @@ class MusicPanelManager:
     ) -> discord.Message:
         lock = self._post_locks.setdefault(guild_id, asyncio.Lock())
         async with lock:
-            old = self.registry.pop(guild_id)
-            if old is not None:
-                await self._disable_record(old)
             snapshot = self.actions.ui_snapshot(guild_id)
             view = MusicPanelView(self.actions, self, guild_id, voice_channel_id, snapshot)
-            message = await destination.send(
-                embed=build_music_embed(
-                    voice_channel_id,
-                    snapshot,
-                    self.actions.ui_audio_settings(guild_id),
-                    self.bump_interval_minutes(guild_id),
-                ),
-                view=view,
-            )
+            try:
+                message = await destination.send(
+                    embed=self._panel_embed(guild_id, voice_channel_id, snapshot),
+                    view=view,
+                )
+            except discord.HTTPException:
+                view.stop()
+                raise
             record = MusicPanelRecord(
                 guild_id,
                 voice_channel_id,
@@ -1676,10 +1760,10 @@ class MusicPanelManager:
                 pending_snapshot=snapshot,
             )
             view._registered = True
-            self.registry.put(record)
-            # A player event may have occurred while destination.send awaited
-            # Discord with no registry record present. Re-render from a fresh
-            # snapshot after registration so that event cannot be lost.
+            old = self.registry.put(record)
+            if old is not None:
+                await self._disable_record(old)
+            # Player events during the send went to the previous panel.
             fresh_snapshot = self.actions.ui_snapshot(guild_id)
             if fresh_snapshot != snapshot:
                 await self.refresh(guild_id, fresh_snapshot)
@@ -1721,12 +1805,7 @@ class MusicPanelManager:
             )
             try:
                 message = await old.destination.send(
-                    embed=build_music_embed(
-                        old.voice_channel_id,
-                        snapshot,
-                        self.actions.ui_audio_settings(guild_id),
-                        self.bump_interval_minutes(guild_id),
-                    ),
+                    embed=self._panel_embed(guild_id, old.voice_channel_id, snapshot),
                     view=view,
                 )
             except (discord.Forbidden, discord.HTTPException):
@@ -1869,11 +1948,8 @@ class MusicPanelManager:
                 record.view.sync(current_snapshot)
                 try:
                     await record.message.edit(
-                        embed=build_music_embed(
-                            record.voice_channel_id,
-                            current_snapshot,
-                            self.actions.ui_audio_settings(guild_id),
-                            self.bump_interval_minutes(guild_id),
+                        embed=self._panel_embed(
+                            guild_id, record.voice_channel_id, current_snapshot,
                         ),
                         view=record.view,
                     )
@@ -1889,6 +1965,7 @@ class MusicPanelManager:
                     record.view.stop()
                     return
                 record.applied_version = target_version
+                await record.view.refresh_settings_menus()
 
     def request_refresh(
         self,

@@ -73,6 +73,22 @@ class RecordingEmbedTests(unittest.TestCase):
 
 
 class RecordingPanelTests(unittest.IsolatedAsyncioTestCase):
+    async def test_failed_repost_keeps_the_previous_stop_button(self) -> None:
+        actions = _Actions(RecordingPanelState(True, 10, 1, "Phòng"))
+        manager = RecordingPanelManager(actions)
+        self.addAsyncCleanup(manager.close)
+        message = MagicMock(id=10, edit=AsyncMock(side_effect=OSError("Reset")))
+        await manager.post_panel(
+            MagicMock(send=AsyncMock(return_value=message)), 1, 9, voice_channel_name="Phòng",
+        )
+        panel = manager.get(1)
+        other = MagicMock(send=AsyncMock(side_effect=OSError("Reset")))
+        with self.assertRaises(OSError):
+            await manager.post_panel(other, 1, 9, voice_channel_name="Phòng")
+        self.assertIs(manager.get(1), panel)
+        self.assertFalse(panel.view.is_finished())
+        self.assertFalse(panel.view.stop_recording.disabled)
+
     async def test_second_post_edits_the_same_message(self) -> None:
         actions = _Actions()
         manager = RecordingPanelManager(actions)

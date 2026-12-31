@@ -26,9 +26,10 @@ from .tts import (
     normalize_tts_language,
     now_playing_speech,
     play_tts_on_voice_client,
+    prepare_speech_source,
     tts_playback_timeout,
 )
-from .voice import disconnect_guild_voice_client
+from .voice import disconnect_guild_voice_client, stop_playback
 
 log = logging.getLogger(__name__)
 
@@ -395,7 +396,7 @@ class GuildPlayer:
             return False
 
         self._skip_requested = True
-        voice_client.stop()
+        stop_playback(voice_client)
         self._schedule_state_change()
         return True
 
@@ -508,7 +509,7 @@ class GuildPlayer:
             ),
         )
         self._state = PlaybackState.LOADING
-        voice_client.stop()
+        stop_playback(voice_client)
         self._schedule_state_change()
         return JumpResult.SUCCESS
 
@@ -519,7 +520,7 @@ class GuildPlayer:
 
         voice_client = self.guild.voice_client
         if voice_client and (voice_client.is_playing() or voice_client.is_paused()):
-            voice_client.stop()
+            stop_playback(voice_client)
 
         self._task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
@@ -636,12 +637,17 @@ class GuildPlayer:
                     continue
 
             if jump_request is None:
+                if not await self._wait_for_voice_output(voice_client):
+                    continue
                 # TTS failures never block the queue. Status strings are Vietnamese.
                 await self._announce_now_playing(self.current)
                 if await self._finish_loading_skip():
                     jump_request = None
                     continue
 
+            # A clip or a chat message may have started during the announcement.
+            if not await self._wait_for_voice_output(voice_client):
+                continue
             playback_finished = asyncio.Event()
             try:
                 resolved_track = self._resolved_track
@@ -718,6 +724,19 @@ class GuildPlayer:
                 self._finish_current()
             await self._notify_state_change()
 
+    async def _wait_for_voice_output(self, voice_client: discord.VoiceClient) -> bool:
+        """Let standalone speech or a clip finish before starting a song."""
+        while (
+            not self._skip_requested
+            and self.guild.voice_client is voice_client
+            and voice_client.is_connected()
+        ):
+            if not (voice_client.is_playing() or voice_client.is_paused()):
+                return True
+            await asyncio.sleep(0.1)
+        # The main loop handles a skip, disconnection or replaced voice client.
+        return False
+
     async def _announce_now_playing(self, track: QueuedTrack | Track) -> None:
         """Send text status and speak the same announcement in the voice channel."""
         title = track.title
@@ -743,6 +762,12 @@ class GuildPlayer:
 
     def set_frame_tap(self, tap: FrameTap | None) -> None:
         """Copy later music, TTS, and soundboard frames into *tap*."""
+        # A take can outlast the entire music queue. Keep this player (and
+        # its voice connection) until the recorder detaches.
+        if self.frame_tap is None and tap is not None:
+            self.reserve_activity()
+        elif self.frame_tap is not None and tap is None:
+            self.release_activity()
         self.frame_tap = tap
         mixer = self._mixer
         if mixer is not None:
@@ -809,7 +834,7 @@ class GuildPlayer:
                 return False
 
         if voice_client.is_playing() or voice_client.is_paused():
-            voice_client.stop()
+            stop_playback(voice_client)
 
         if self.frame_tap is not None:
             source = TappedAudioSource(source, self.frame_tap, "soundboard")
@@ -837,7 +862,7 @@ class GuildPlayer:
                 self.guild.id,
             )
             if voice_client.is_playing():
-                voice_client.stop()
+                stop_playback(voice_client)
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(finished.wait(), timeout=2.0)
             return False
@@ -865,8 +890,8 @@ class GuildPlayer:
 
         audio_path: Path | None = None
         try:
-            source, audio_path = await asyncio.to_thread(
-                self.tts.create_audio_source,
+            source, audio_path = await prepare_speech_source(
+                self.tts,
                 text,
                 volume=getattr(self, "tts_volume", self.volume),
             )

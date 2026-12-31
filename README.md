@@ -4,7 +4,7 @@ A focused Discord voice bot built with `discord.py` and `yt-dlp`. It supports a 
 Discord music-control panel, URL and YouTube-playlist playback, Spotify links,
 YouTube search, per-server queues, pause/resume, previous, timestamp jumps,
 majority vote-skip, track/queue looping, slash aliases (`/music`, `/soundboard`,
-`/playlist`), a **custom soundboard** (MyInstants search, YouTube, or direct clips
+`/playlist`, `/record`), a **custom soundboard** (MyInstants search, YouTube, or direct clips
 saved as MP3), personal and **server playlists**, TTS "now playing" announcements,
 queue restore after restart, and **voice-chat sessions** that join a VC and read
 that channel's text chat aloud (via gTTS).
@@ -14,9 +14,25 @@ Source comments, logs, and this README stay in English.
 
 ## Recording
 
-`!tfd record` joins your voice channel and posts one shared **Ghi âm** panel. It does not start a take by itself. Anyone in that voice channel can press **Bắt đầu** or **Dừng**. People outside the channel cannot.
+`!tfd record` and `/record` join your voice channel and open a shared **Ghi âm** panel.
+The slash command gives you a private link to the panel. A take begins only when
+someone in that voice channel presses **Bắt đầu**. Anyone in the room can press **Dừng**.
 
-A take stores separate time-aligned MP3s: one per person who speaks, plus `music.mp3`, `tts.mp3`, and `soundboard.mp3`. Music is kept at full volume, not the ducked level heard in the call. The panel shows the elapsed time and how many people have spoken. When the take stops, the bot posts a track list in the same text channel and attaches `take.zip` when Discord accepts the file.
+Each speaker gets a separate time-aligned MP3 alongside `music.mp3`, `tts.mp3`
+and `soundboard.mp3`. The music track stays at full volume. Skipping or seeking
+music keeps the microphones recording, and an empty queue won't disconnect an
+active take. The panel shows elapsed time and the number of speakers.
+
+When the take ends, the bot posts a summary and attaches `take.zip` in the text
+channel where someone pressed **Bắt đầu**. Opening the panel elsewhere cannot
+redirect a recording. If Discord rejects the attachment, the bot sends a
+download link when R2 has one or explains how to get the saved file.
+
+The panel shows **Đang lưu** while FFmpeg joins the chunks and the bot delivers
+the ZIP. Music controls remain available. Multi-chunk tracks are re-encoded at
+their original bitrate to remove padding between chunks. Long calls can take
+time to process. If an encoder fails, the summary reports missing tracks and
+the ZIP includes the tracks that were saved.
 
 Pressing **Dừng** is one way to finish. The take also finishes when the bot leaves, is force-disconnected, or the voice channel is deleted, and when it reaches `RECORDING_MAX_MINUTES` (default 120) or `RECORDING_MAX_BYTES` (default 2 GiB). A person leaving the room does not stop the take; later speech from that same account continues on their MP3.
 
@@ -85,7 +101,8 @@ The default prefix is `!tfd `, including the trailing space.
 
 ### Shared music panel
 
-1. Join a voice channel and run `!tfd music`.
+1. Join a voice channel and run `!tfd music` or `/music`. The slash command also
+   sends you a private link to the shared panel.
 2. Use **Tìm bài** to enter a search phrase, YouTube URL, Spotify URL, or playlist URL.
    Plain queries show up to five ephemeral numbered results; press the matching
    **1**–**5** button to append one to the queue.
@@ -100,6 +117,8 @@ The default prefix is `!tfd `, including the trailing space.
    help menu. `!tfd help` opens the same menu from a text command.
 5. The public panel shows the current track and the next five queued tracks. Search
    results, queue pages, confirmations, and errors are visible only to the requester.
+   If the waiting list changes while you remove, move or clear songs, the bot
+   asks you to review the updated queue before trying again.
 6. **Đọc tên bài** toggles the spoken song-title announcement; the text
    **Đang phát** announcement is still posted when speech is off. **Đọc tin nhắn**
    starts or stops reading the voice channel's text chat without stopping music or
@@ -129,7 +148,8 @@ The default prefix is `!tfd `, including the trailing space.
    stores an MP3 plus a JSON index on disk, and plays the clip over music with
    the same ducking used for TTS. Anyone in the bound voice room can play;
    only the member who added a clip (or someone with **Manage Server**) can
-   delete it. The library is capped at 40 clips per server. Clips persist
+   delete it. Press **Xóa** to choose a clip from the current page privately and
+   confirm its name without playing it. The library is capped at 40 clips per server. Clips persist
    across bot restarts (unlike in-memory audio settings). Optional Cloudflare
    R2 (`R2_BUCKET` plus access keys) is the durable store; the server keeps a
    local play cache and deletes unused MP3s after `SOUNDBOARD_CACHE_DAYS`
@@ -147,12 +167,13 @@ Runtime audio settings are kept in memory. They reset to `DEFAULT_VOLUME`,
 restarts; the automatic panel-bump interval also resets to off. No database
 persistence is performed.
 
-Both speech controls are unavailable when `TTS_ENABLED=false`. In that mode,
-**Cài đặt** still allows music-volume changes, while the inactive TTS fields are hidden
-and left unchanged.
+When `TTS_ENABLED=false`, the bot disables speech controls and directs
+`!tfd join` users to the music command. **Cài đặt âm thanh** still lets you
+change music volume and the automatic panel bump interval.
 
 Only one panel is active per Discord server during the current process. Opening a new
-panel disables the old one. An automatic bump sends a fresh panel at the bottom of
+panel disables the old one only after Discord accepts the replacement.
+An automatic bump sends a fresh panel at the bottom of
 the same text channel and then deletes the superseded panel, without changing music,
 queue, voice-room binding, or TTS state. If deleting the old message fails, its
 controls are disabled instead. Automatic bumps pause while the bot is disconnected.
@@ -173,8 +194,8 @@ that channel instead.
 
 ### Saved playlists
 
-Click **My Playlist** on the music panel, or run `!tfd playlist` and click
-**Danh sách của tôi** to open a private picker. Each member has their own library
+Use `/playlist` or click **Danh sách phát** on the music panel to open a private
+picker. With `!tfd playlist`, click **Danh sách của tôi**. Each member has their own library
 in each Discord server. Only that member can browse, edit, delete, or load it.
 **Máy chủ** (or `!tfd playlist server list`) switches to shared server playlists.
 Anyone in the room can play or add tracks to a server list; creating, renaming,
@@ -183,6 +204,8 @@ The picker supports creating and renaming playlists, adding songs from URLs or
 five numbered search results, removing songs, and moving a song by its position.
 Playlist and track lists are paginated. Editing a song from an outdated form is
 rejected and the picker refreshes so a changed position cannot affect another song.
+Switching between personal and server libraries invalidates pending forms,
+search results and delete confirmations from the other library.
 
 **Lưu hàng đợi** creates a new playlist containing the current song followed by
 all waiting songs, in order. **Phát** appends the selected playlist to the shared
@@ -244,7 +267,10 @@ normal rebuilds; `docker compose down -v` deletes named volumes and their data.
 ### Voice-chat session (join + monitor)
 
 1. Join a voice channel yourself.
-2. Run `!tfd join` (in any text channel, or in the VC chat).
+2. Run `!tfd join` in any text channel or in the VC chat. This turns **Đọc tin nhắn**
+   back on even if you disabled it before leaving. The reply links to the voice
+   channel being read. During connection, the bot holds up to 24 new messages from
+   that room in memory and discards them if the join fails.
 3. Type in that **voice channel's text chat** — the bot speaks the message body
    (name prefix is off by default).
    While the bot is in a voice channel, **Thông báo người tham gia** (on by default)

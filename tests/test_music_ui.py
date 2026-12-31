@@ -279,7 +279,7 @@ class EmbedAndViewTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(view.open_soundboard.label, "Bảng âm thanh")
         self.assertEqual(view.show_help.label, "Trợ giúp")
         self.assertFalse(view.show_help.disabled)
-        self.assertEqual(view.open_playlists.label, "My Playlist")
+        self.assertEqual(view.open_playlists.label, "Danh sách phát")
         self.assertFalse(view.open_playlists.disabled)
 
     async def test_playlist_button_opens_requester_library(self) -> None:
@@ -416,8 +416,6 @@ class InteractionViewTests(unittest.IsolatedAsyncioTestCase):
 
         interaction.response.send_message.assert_awaited_once_with(
             "Vui lòng nhập tên bài hát hoặc URL.",
-            view=None,
-            embed=None,
             ephemeral=True,
         )
         interaction.response.defer.assert_not_awaited()
@@ -623,6 +621,9 @@ class InteractionViewTests(unittest.IsolatedAsyncioTestCase):
         menu = open_interaction.response.send_message.await_args.kwargs["view"]
         self.assertTrue(menu.read_song_title.disabled)
         self.assertTrue(menu.announce_join.disabled)
+        self.assertIn("Tắt", menu.announce_join.label)
+        self.assertEqual(menu.announce_join.style, discord.ButtonStyle.secondary)
+        self.assertIn("TTS đang bị tắt", menu.render_embed().description)
         self.assertFalse(menu.open_volume_form.disabled)
         volume_interaction = _interaction()
         await menu.open_volume_form.callback(volume_interaction)
@@ -984,8 +985,6 @@ class InteractionViewTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(rejected), 1)
         rejected[0].response.send_message.assert_awaited_once_with(
             "Kết quả này đã được sử dụng.",
-            view=None,
-            embed=None,
             ephemeral=True,
         )
         self.assertTrue(all(child.disabled for child in view.children))
@@ -1116,6 +1115,76 @@ class InteractionViewTests(unittest.IsolatedAsyncioTestCase):
 
 
 class PanelManagerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_chat_state_refresh_only_edits_live_menus_when_it_changes(self) -> None:
+        actions = _Actions()
+        manager = MusicPanelManager(actions)
+        self.addAsyncCleanup(manager.close)
+        public = MagicMock(id=1, edit=AsyncMock())
+        await manager.post_panel(MagicMock(send=AsyncMock(return_value=public)), 1, 2)
+        panel = manager.get(1).view
+        menus = []
+        for user_id in (10, 11, 12):
+            opened = _interaction(user_id)
+            opened.original_response.return_value = MagicMock(edit=AsyncMock())
+            await panel.audio_settings.callback(opened)
+            menus.append(opened.response.send_message.await_args.kwargs["view"])
+        live, expired, deleted = menus
+        expired.stop()
+        deleted.message.edit.side_effect = discord.NotFound(
+            MagicMock(status=404, reason="Not Found"), "Gone"
+        )
+        await manager.refresh(1)
+        live.message.edit.assert_not_awaited()
+        actions.chat_reading = True
+        await manager.refresh(1)
+        await manager.refresh(1)
+        self.assertIs(manager.get(1).view, panel)
+        self.assertEqual(live.read_chat.label, "Đọc tin nhắn: Bật")
+        live.message.edit.assert_awaited_once()
+        expired.message.edit.assert_not_awaited()
+        deleted.message.edit.assert_awaited_once()
+        actions.chat_reading = False
+        await manager.refresh(1)
+        self.assertEqual(live.read_chat.label, "Đọc tin nhắn: Tắt")
+        self.assertEqual(live.message.edit.await_count, 2)
+        deleted.message.edit.assert_awaited_once()
+
+    async def test_panel_shows_tts_disabled_even_after_refresh_and_bump(self) -> None:
+        actions = _Actions(_snapshot())
+        actions.tts_available = False
+        manager = MusicPanelManager(actions)
+        self.addAsyncCleanup(manager.close)
+        first = MagicMock(id=1, edit=AsyncMock(), delete=AsyncMock())
+        second = MagicMock(id=2, edit=AsyncMock())
+        destination = MagicMock(send=AsyncMock(side_effect=[first, second]))
+        await manager.post_panel(destination, 1, 2)
+        await manager.refresh(1)
+        await manager.bump_panel(1)
+        calls = [*destination.send.await_args_list, first.edit.await_args, second.edit.await_args]
+        for call in calls:
+            embed = call.kwargs["embed"]
+            info = next(f.value for f in embed.fields if f.name == "Cài đặt âm thanh")
+            self.assertIn("TTS: Tắt", info)
+            self.assertNotIn("Tham gia: Bật", info)
+
+    async def test_failed_repost_keeps_existing_panel_usable(self) -> None:
+        manager = MusicPanelManager(_Actions(_snapshot()))
+        self.addAsyncCleanup(manager.close)
+        message = MagicMock(id=100, edit=AsyncMock())
+        await manager.post_panel(MagicMock(send=AsyncMock(return_value=message)), 1, 2)
+        old = manager.get(1)
+        rejected = discord.Forbidden(MagicMock(status=403, reason="Forbidden"), "Denied")
+        destination = MagicMock(send=AsyncMock(side_effect=rejected))
+
+        with self.assertRaises(discord.Forbidden):
+            await manager.post_panel(destination, 1, 2)
+
+        self.assertIs(manager.get(1), old)
+        self.assertFalse(old.view.is_finished())
+        message.edit.assert_not_awaited()
+        await manager.refresh(1)
+        message.edit.assert_awaited_once()
+
     async def test_posting_fresh_panel_disables_previous_panel(self) -> None:
         actions = _Actions(_snapshot())
         manager = MusicPanelManager(actions)

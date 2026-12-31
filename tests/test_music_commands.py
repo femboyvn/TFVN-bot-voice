@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
@@ -10,13 +12,250 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 import discord
 from discord.ext import commands
 
+from src.config import Settings
 from src.media import MediaBatch, MediaExtractionError, QueuedTrack, SearchResult
 from src.cogs.music import MusicCog
 from src.voice import VoiceConnectionFailed
-from src.music_ui import PANEL_INTERACTION_TOKEN
-from src.player import GuildAudioSettings, JumpResult
+from src.music_ui import (
+    PANEL_INTERACTION_TOKEN,
+    ClearQueueConfirmation,
+    QueueEditModal,
+    QueuePaginatorView,
+)
+from src.player import GuildAudioSettings, JumpResult, PlayerManager
 from src.playlists import PlaybackSession
+from src.recording import RecordingService, SyncResult, _write_take_zip
+from src.session import DEFAULT_SPEECH_QUEUE_MAX, SessionManager
 from src.soundboard import SoundboardEntry
+from src.tts import TextToSpeech
+from tests.test_recording import MemoryEncoder
+
+
+class ChatRejoinTests(unittest.IsolatedAsyncioTestCase):
+    """Drive the real session, command, and connection paths without Discord."""
+
+    async def asyncSetUp(self) -> None:
+        self.channel = MagicMock(spec=discord.VoiceChannel, id=7)
+        self.channel.name = "Phòng nhạc"
+        self.channel.connect = AsyncMock(side_effect=self._connect)
+        self.guild = Mock(id=1, voice_client=None)
+        self.guild.get_channel.return_value = self.channel
+        self.bot = Mock(loop=asyncio.get_running_loop(), user=Mock(id=55))
+        self.bot.get_guild.return_value = self.guild
+        self.author = Mock(id=10, bot=False, display_name="Lan")
+        self.author.voice.channel = self.channel
+        self.ctx = Mock(
+            guild=self.guild, author=self.author, prefix="!tfd ", send=AsyncMock()
+        )
+        tts = TextToSpeech(lang="vi")
+        self.sessions = SessionManager(self.bot, tts, volume=0.7)
+        players = PlayerManager(
+            self.bot, Mock(), volume=0.7, idle_timeout=60, tts=tts,
+            keep_connected=self.sessions.keep_connected,
+        )
+        self.sessions.bind_players(players)
+        self.cog = MusicCog(
+            self.bot, Settings(discord_token="test", voice_connect_retries=1),
+            Mock(), players, self.sessions, Mock(), Mock(clear_playback=AsyncMock()),
+        )
+        self.addAsyncCleanup(self.sessions.close_all)
+        self.addAsyncCleanup(players.close_all)
+        self.addAsyncCleanup(self.cog.music_ui.close)
+        self.synthesis = self.enterContext(
+            patch.object(TextToSpeech, "create_audio_source", return_value=(Mock(), None))
+        )
+
+    async def _connect(self, **kwargs: object) -> discord.VoiceClient:
+        client = MagicMock(spec=kwargs["cls"], channel=self.channel)
+        client.is_connected.return_value = True
+        client.is_playing.return_value = client.is_paused.return_value = False
+        client.play.side_effect = lambda source, *, after: after(None)
+        client.disconnect.side_effect = lambda **kw: setattr(
+            self.guild, "voice_client", None
+        )
+        self.guild.voice_client = client
+        return client
+
+    async def _chat(self, text: str, *, channel_id: int = 7) -> None:
+        await self.cog.on_message(Mock(
+            guild=self.guild, author=self.author, channel=Mock(id=channel_id),
+            clean_content=text,
+        ))
+
+    async def _turn_off_and_leave(self) -> None:
+        await self.cog.join.callback(self.cog, self.ctx)
+        interaction = MagicMock(guild=self.guild, user=self.author, extras={})
+        await self.cog.ui_toggle_chat_reading(interaction, 1, 7)
+        await self._chat("Không đọc khi đang tắt")
+        await self.cog.leave.callback(self.cog, self.ctx)
+        self.assertFalse(self.sessions.is_active(1))
+        self.assertIsNone(self.guild.voice_client)
+        self.assertIsNone(self.cog.music_ui.get(1))
+
+    async def test_join_without_panel_reads_after_off_leave_and_late_disconnect(self) -> None:
+        await self._turn_off_and_leave()
+        await self.cog.join.callback(self.cog, self.ctx)
+        confirmation = self.ctx.send.await_args.args[0]
+        self.assertIn("Đã bật đọc tin nhắn", confirmation)
+        self.assertIn("<#7>", confirmation)
+        await self.cog.on_voice_state_update(
+            Mock(id=55, bot=True, guild=self.guild), Mock(channel=self.channel),
+            Mock(channel=None),
+        )
+        self.assertTrue(self.cog.ui_chat_reading_enabled(1))
+        await self._chat("Kênh khác", channel_id=8)
+        await self._chat("!tfd join")
+        await self._chat("Chào lần nữa")
+        await asyncio.wait_for(self.sessions.get(1)._queue.join(), 1)
+        self.synthesis.assert_called_once_with("Chào lần nữa", volume=0.7)
+        self.guild.voice_client.play.assert_called_once()
+
+    async def test_delayed_move_cannot_stop_a_new_session_in_the_same_room(self) -> None:
+        await self._turn_off_and_leave()
+        member = Mock(id=55, bot=True, guild=self.guild)
+        other = Mock(id=8)
+        move = None
+
+        async def reconnect(**kwargs: object) -> discord.VoiceClient:
+            nonlocal move
+            member.voice.channel = other
+            move = asyncio.create_task(self.cog.on_voice_state_update(
+                member, Mock(channel=self.channel), Mock(channel=other)
+            ))
+            # The move handler waits on the join command's guild lock.
+            await asyncio.sleep(0)
+            member.voice.channel = self.channel
+            return await self._connect(**kwargs)
+
+        self.channel.connect.side_effect = reconnect
+        await self.cog.join.callback(self.cog, self.ctx)
+        await asyncio.wait_for(move, 1)
+        self.assertTrue(self.sessions.is_active(1))
+        await self._chat("Vẫn đang đọc")
+        await asyncio.wait_for(self.sessions.get(1)._queue.join(), 1)
+        self.guild.voice_client.play.assert_called_once()
+
+        # A real subsequent move must still stop reading the former room.
+        member.voice.channel = other
+        self.guild.voice_client.channel = other
+        await self.cog.on_voice_state_update(
+            member, Mock(channel=self.channel), Mock(channel=other)
+        )
+        self.assertFalse(self.sessions.is_active(1))
+
+    async def test_two_quick_moves_still_stop_the_original_room_reader(self) -> None:
+        await self.cog.join.callback(self.cog, self.ctx)
+        member = Mock(id=55, bot=True, guild=self.guild)
+        member.voice.channel = self.guild.voice_client.channel = Mock(id=9)
+        await self.cog.on_voice_state_update(
+            member, Mock(channel=self.channel), Mock(channel=Mock(id=8))
+        )
+        self.assertFalse(self.sessions.is_active(1))
+
+    async def test_join_reads_first_chat_while_reconnecting_only_in_requested_room(self) -> None:
+        await self._turn_off_and_leave()
+
+        async def reconnect(**kwargs: object) -> discord.VoiceClient:
+            await self._chat("Câu đầu")
+            await self._chat("Kênh khác", channel_id=8)
+            await self._chat("!tfd join")
+            return await self._connect(**kwargs)
+
+        self.channel.connect.side_effect = reconnect
+        await self.cog.join.callback(self.cog, self.ctx)
+        await self._chat("Câu sau")
+        await asyncio.wait_for(self.sessions.get(1)._queue.join(), 1)
+        self.assertEqual(
+            [call.args[0] for call in self.synthesis.call_args_list],
+            ["Câu đầu", "Câu sau"],
+        )
+
+    async def test_rejoin_does_not_wait_for_or_replay_previous_connection_audio(self) -> None:
+        await self.cog.join.callback(self.cog, self.ctx)
+        old = self.sessions.get(1)
+        playing = asyncio.Event()
+        # The old connection vanishes before its playback callback arrives.
+        self.guild.voice_client.play.side_effect = lambda *a, **kw: playing.set()
+        await self._chat("Đang đọc")
+        await asyncio.wait_for(playing.wait(), 1)
+        await self._chat("Đợi ở phiên cũ")
+        self.guild.voice_client = None
+        await self.cog.join.callback(self.cog, self.ctx)
+        self.assertFalse(old.active)
+        self.assertTrue(old._task.done())
+        self.assertTrue(old._queue.empty())
+        await asyncio.wait_for(old._queue.join(), 1)
+        await self._chat("Phiên mới")
+        await asyncio.wait_for(self.sessions.get(1)._queue.join(), 1)
+        self.assertEqual(
+            [call.args[0] for call in self.synthesis.call_args_list],
+            ["Đang đọc", "Phiên mới"],
+        )
+        self.guild.voice_client.play.assert_called_once()
+
+    async def test_repeated_join_on_a_live_connection_keeps_one_reader(self) -> None:
+        await self.cog.join.callback(self.cog, self.ctx)
+        current = self.sessions.get(1)
+        await self.cog.join.callback(self.cog, self.ctx)
+        self.assertIs(self.sessions.get(1), current)
+        self.channel.connect.assert_awaited_once()
+        await self._chat("Chỉ một lần")
+        await asyncio.wait_for(current._queue.join(), 1)
+        self.guild.voice_client.play.assert_called_once()
+
+    async def test_join_recovers_when_the_reader_has_stopped(self) -> None:
+        await self.cog.join.callback(self.cog, self.ctx)
+        old = self.sessions.get(1)
+        old._task.cancel()
+        await asyncio.gather(old._task, return_exceptions=True)
+        self.assertFalse(self.cog.ui_chat_reading_enabled(1))
+        self.assertFalse(old.enqueue_speech("Phiên cũ"))
+        await self.cog.join.callback(self.cog, self.ctx)
+        self.assertIsNot(self.sessions.get(1), old)
+        await self._chat("Đã trở lại")
+        await asyncio.wait_for(self.sessions.get(1)._queue.join(), 1)
+        self.guild.voice_client.play.assert_called_once()
+
+    async def test_client_error_on_one_line_does_not_silence_the_next(self) -> None:
+        await self.cog.join.callback(self.cog, self.ctx)
+        client = self.guild.voice_client
+        session = self.sessions.get(1)
+        with patch.object(client, "is_playing", side_effect=RuntimeError("voice busy")):
+            with self.assertLogs("src.session", level="ERROR") as logs:
+                await self._chat("Lỗi tạm thời")
+                await asyncio.wait_for(session._queue.join(), 1)
+        self.assertNotIn("Lỗi tạm thời", str(logs.output))
+        await self._chat("Đọc tiếp")
+        await asyncio.wait_for(session._queue.join(), 1)
+        self.synthesis.assert_called_once_with("Đọc tiếp", volume=0.7)
+        client.play.assert_called_once()
+
+    async def test_rejoin_drops_failed_attempts_and_chat_before_the_command(self) -> None:
+        async def fail(**kwargs: object) -> None:
+            await self._chat("Chưa vào được")
+            raise discord.ClientException("Connection lost")
+
+        self.channel.connect.side_effect = fail
+        await self.cog.join.callback(self.cog, self.ctx)
+        self.assertFalse(self.sessions.is_active(1))
+        await self._chat("Ngoài phiên")
+        self.channel.connect.side_effect = self._connect
+        await self.cog.join.callback(self.cog, self.ctx)
+        await self._chat("Phiên mới")
+        await asyncio.wait_for(self.sessions.get(1)._queue.join(), 1)
+        self.synthesis.assert_called_once_with("Phiên mới", volume=0.7)
+
+    async def test_join_buffers_at_most_one_speech_queue_of_new_chat(self) -> None:
+        async def reconnect(**kwargs: object) -> discord.VoiceClient:
+            for index in range(DEFAULT_SPEECH_QUEUE_MAX + 2):
+                await self._chat(f"Tin {index}")
+            return await self._connect(**kwargs)
+
+        self.channel.connect.side_effect = reconnect
+        await self.cog.join.callback(self.cog, self.ctx)
+        await asyncio.wait_for(self.sessions.get(1)._queue.join(), 2)
+        self.assertEqual(self.synthesis.call_count, DEFAULT_SPEECH_QUEUE_MAX)
+        self.assertEqual(self.synthesis.call_args_list[0].args[0], "Tin 2")
 
 
 class StopVsLeaveTests(unittest.IsolatedAsyncioTestCase):
@@ -55,6 +294,7 @@ class StopVsLeaveTests(unittest.IsolatedAsyncioTestCase):
             self.playlists,
         )
         self.ctx = AsyncMock()
+        self.ctx.interaction = None
         self.ctx.guild.id = 1
         self.ctx.prefix = "!tfd "
         self.ctx.voice_client = MagicMock()
@@ -69,6 +309,24 @@ class StopVsLeaveTests(unittest.IsolatedAsyncioTestCase):
         typing_context.__aenter__ = AsyncMock(return_value=None)
         typing_context.__aexit__ = AsyncMock(return_value=None)
         self.ctx.typing = Mock(return_value=typing_context)
+
+    async def test_missing_argument_shows_localized_usage_with_the_actual_prefix(self) -> None:
+        self.ctx.command = self.cog.play
+        self.ctx.prefix = "?"
+        error = commands.MissingRequiredArgument(self.cog.play.clean_params["query"])
+        await self.cog.cog_command_error(self.ctx, error)
+        message = self.ctx.send.await_args.args[0]
+        self.assertIn("?play <URL hoặc từ khóa>", message)
+        self.assertNotIn("query", message)
+
+    async def test_forbidden_panel_post_explains_required_permissions(self) -> None:
+        self.ctx.command = self.cog.music
+        denied = discord.Forbidden(Mock(status=403, reason="Forbidden"), "Denied")
+        await self.cog.cog_command_error(self.ctx, commands.CommandInvokeError(denied))
+        message = self.ctx.send.await_args.args[0]
+        self.assertIn("quyền", message)
+        self.assertIn("gửi tin nhắn", message.lower())
+        self.assertNotIn("log", message)
 
     async def test_stop_with_session_keeps_connection_and_session(self) -> None:
         self.sessions.is_active.return_value = True
@@ -171,12 +429,94 @@ class StopVsLeaveTests(unittest.IsolatedAsyncioTestCase):
         self.cog.music_ui.refresh.assert_awaited_once_with(1)
         self.assertIn("theo dõi chat", self.ctx.send.await_args.args[0])
 
+    async def test_join_after_turning_off_chat_updates_open_settings_and_reads(self) -> None:
+        self.bot.loop = asyncio.get_running_loop()
+        self.bot.get_guild.return_value = self.ctx.guild
+        self.players.get.return_value = None
+        tts = Mock()
+        tts.create_audio_source.return_value = (Mock(), None)
+        sessions = SessionManager(self.bot, tts, volume=0.7)
+        self.cog.sessions = sessions
+        self.addAsyncCleanup(sessions.close_all)
+        self.addAsyncCleanup(self.cog.music_ui.close)
+        channel = MagicMock(spec=discord.VoiceChannel, id=7)
+        channel.name = "Phòng nhạc"
+        client = MagicMock(spec=discord.VoiceClient, channel=channel)
+        client.is_connected.return_value = True
+        client.is_playing.return_value = client.is_paused.return_value = False
+        client.play.side_effect = lambda source, *, after: after(None)
+        self.ctx.guild.voice_client = self.ctx.voice_client = client
+        self.ctx.author.voice.channel = channel
+        self.ctx.author.id = 10
+        await self.cog.join.callback(self.cog, self.ctx)
+        await self.cog.music_ui.post_panel(self.ctx.channel, 1, 7)
+        panel = self.cog.music_ui.get(1).view
+
+        opened = self._make_panel_interaction()
+        opened.response.is_done.return_value = False
+        opened.response.send_message = AsyncMock()
+        private_message = Mock(edit=AsyncMock())
+        opened.original_response = AsyncMock(return_value=private_message)
+        await panel.audio_settings.callback(opened)
+        menu = opened.response.send_message.await_args.kwargs["view"]
+        toggle = self._make_panel_interaction()
+        toggle.response.defer = AsyncMock()
+        toggle.edit_original_response = AsyncMock()
+        await menu.read_chat.callback(toggle)
+        self.assertFalse(sessions.is_active(1))
+        self.assertEqual(menu.read_chat.label, "Đọc tin nhắn: Tắt")
+        private_message.edit.assert_not_awaited()
+
+        await self.cog.join.callback(self.cog, self.ctx)
+        self.assertTrue(sessions.is_active(1))
+        self.assertEqual(panel.toggle_chat_reading.label, "Đọc tin nhắn: Bật")
+        message = Mock(
+            guild=self.ctx.guild, channel=channel, clean_content="Xin chào",
+            author=Mock(bot=False, id=10, display_name="Lan"),
+        )
+        await self.cog.on_message(message)
+        await asyncio.wait_for(sessions.get(1)._queue.join(), 1)
+        tts.create_audio_source.assert_called_once_with("Xin chào", volume=0.7)
+        client.play.assert_called_once()
+        self.assertEqual(menu.read_chat.label, "Đọc tin nhắn: Bật")
+        private_message.edit.assert_awaited_once()
+        self.assertIs(private_message.edit.await_args.kwargs["view"], menu)
+        self.assertIsNone(private_message.edit.await_args.kwargs["content"])
+
+    async def test_disabled_tts_does_not_join_or_suggest_a_silent_session(self) -> None:
+        self.settings.tts_enabled = False
+        self.ctx.prefix = "!bot "
+        self.ctx.guild.voice_client = None
+        channel = MagicMock(spec=discord.VoiceChannel)
+        channel.id = 7
+        self.ctx.author.voice.channel = channel
+        self.sessions.start.return_value.voice_channel_name = "Phòng nhạc"
+        with patch(
+            "src.cogs.music.get_or_connect_voice_client", return_value=Mock(channel=channel),
+        ) as connect:
+            for command, args in (
+                (self.cog.join, ()), (self.cog.name_announce, ("on",)),
+            ):
+                with self.subTest(command=command.name):
+                    self.ctx.send.reset_mock()
+                    await command.callback(self.cog, self.ctx, *args)
+                    self.ctx.send.assert_awaited_once()
+                    message = self.ctx.send.await_args.args[0]
+                    self.assertIn("TTS", message)
+                    self.assertIn("tắt", message)
+                    self.assertIn("!bot music", message)
+                    self.assertNotIn("!bot join", message)
+        connect.assert_not_awaited()
+        self.sessions.start.assert_not_called()
+        self.players.set_audio_settings.assert_not_called()
+
     async def test_join_after_disconnect_ignores_stale_session_room(self) -> None:
         stale_session = Mock()
         stale_session.active = True
         stale_session.voice_channel_id = 7
         stale_session.voice_channel_name = "Cũ"
         self.sessions.get.return_value = stale_session
+        self.sessions.stop = AsyncMock(return_value=True)
         self.sessions.is_active.return_value = True
         self.sessions.start.return_value = stale_session
         self.ctx.guild.voice_client = None
@@ -196,6 +536,7 @@ class StopVsLeaveTests(unittest.IsolatedAsyncioTestCase):
             await self.cog.join.callback(self.cog, self.ctx)
 
         connect.assert_awaited_once_with(self.ctx, self.settings)
+        self.sessions.stop.assert_awaited_once_with(self.ctx.guild.id)
         self.sessions.start.assert_called_once_with(self.ctx.guild, new_channel)
 
     async def test_music_after_disconnect_does_not_require_deleted_session_room(
@@ -666,6 +1007,14 @@ class StopVsLeaveTests(unittest.IsolatedAsyncioTestCase):
 
         player.speak_over_music.assert_awaited_once_with("Lan")
 
+    async def test_standalone_join_announcement_uses_the_recording_tap(self) -> None:
+        player = Mock(speak_over_music=AsyncMock(return_value=False))
+        self.players.get.return_value = player
+        self.bot.get_guild.return_value = self.ctx.guild
+        with patch("src.cogs.music.play_tts_on_voice_client") as speak:
+            await self.cog._announce_join_name(1, 7, "Lan")
+        self.assertIs(speak.await_args.kwargs["frame_tap"], player.frame_tap)
+
     async def test_deleted_bound_voice_channel_drops_panel_and_session(self) -> None:
         channel = MagicMock(spec=discord.VoiceChannel)
         channel.id = 7
@@ -716,6 +1065,53 @@ class StopVsLeaveTests(unittest.IsolatedAsyncioTestCase):
         interaction.channel = self.ctx.channel
         interaction.extras = {}
         return interaction
+
+    async def test_queue_edits_use_the_order_shown_when_the_form_opened(self) -> None:
+        manager = PlayerManager(self.bot, self.media, volume=0.7, idle_timeout=60)
+        self.addAsyncCleanup(manager.remove, 1, disconnect=False)
+        player = await manager.get_or_create(self.ctx.guild)
+        self.players.get.return_value = player
+        self.ctx.author.id = 10
+        resolving = asyncio.Event()
+
+        async def wait_for_stream(track):
+            resolving.set()
+            await asyncio.Event().wait()
+
+        self.media.resolve_queued = wait_for_stream
+        tracks = tuple(QueuedTrack(name, f"https://youtu.be/{name}") for name in "ABCD")
+        await player.enqueue_many(tracks, self.ctx.channel)
+        await asyncio.wait_for(resolving.wait(), 1)
+        await self.cog.music_ui.post_panel(self.ctx.channel, 1, 7)
+        self.addAsyncCleanup(self.cog.music_ui.close)
+        panel = self.cog.music_ui.get(1).view
+        queue = QueuePaginatorView(10, player.snapshot().queued, panel_view=panel)
+        remove = QueueEditModal(queue, "remove")
+        move = QueueEditModal(queue, "move")
+        clear = ClearQueueConfirmation(panel, 10)
+        remove.position._value = move.position._value = "1"
+        move.destination._value = "2"
+        for action in (remove.on_submit, move.on_submit, clear.confirm.callback):
+            with self.subTest(action=action):
+                interaction = self._make_panel_interaction()
+                interaction.response.defer = AsyncMock()
+                interaction.followup.send = AsyncMock()
+                interaction.edit_original_response = AsyncMock()
+                async with self.cog._operation_lock(1):
+                    pending = asyncio.create_task(action(interaction))
+                    await asyncio.sleep(0)
+                    if action == remove.on_submit:
+                        player.remove_queued(1)
+                await pending
+                self.assertEqual(player.snapshot().queued, tracks[2:])
+                self.assertIn("đã thay đổi", interaction.followup.send.await_args.args[0])
+                self.assertEqual(queue.queued, tracks[2:])
+
+        fresh = QueueEditModal(queue, "remove")
+        fresh.position._value = "1"
+        await fresh.on_submit(interaction)
+        self.assertEqual(player.snapshot().queued, tracks[3:])
+        self.assertEqual(queue.queued, tracks[3:])
 
     def test_panel_voice_connection_state_uses_cached_guild(self) -> None:
         self.bot.get_guild = Mock(return_value=self.ctx.guild)
@@ -877,6 +1273,22 @@ class StopVsLeaveTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("en", result)
         self.assertIn("Tắt", result)
 
+    async def test_volume_form_keeps_toggles_changed_while_it_was_open(self) -> None:
+        self.players.audio_settings.return_value = GuildAudioSettings(
+            0.7, 0.2, "vi", True, announce_join=False, announce_leave=True,
+            announce_deafen=True, announce_mute=True,
+        )
+        self.players.set_audio_settings.side_effect = lambda guild_id, settings: settings
+        await self.cog.ui_update_audio_settings(
+            self._make_panel_interaction(), 1, 7, GuildAudioSettings(0.55, 0.15, "en"),
+        )
+        self.players.set_audio_settings.assert_called_once_with(
+            1, GuildAudioSettings(
+                0.55, 0.15, "en", True, announce_join=False, announce_leave=True,
+                announce_deafen=True, announce_mute=True,
+            ),
+        )
+
     async def test_panel_audio_settings_store_bump_interval_and_report_it(
         self,
     ) -> None:
@@ -972,8 +1384,7 @@ class StopVsLeaveTests(unittest.IsolatedAsyncioTestCase):
         self.sessions.get.assert_not_called()
         self.assertEqual(requested, GuildAudioSettings(1.25, 0.8, "en", True))
         self.assertIn("125%", result)
-        self.assertIn("20%", result)
-        self.assertIn("vi", result)
+        self.assertNotIn("Tham gia: Bật", result)
         self.assertIn("chỉ âm lượng nhạc", result.lower())
 
     async def test_panel_audio_settings_reject_outside_room_without_mutation(
@@ -1111,6 +1522,22 @@ class StopVsLeaveTests(unittest.IsolatedAsyncioTestCase):
         result = await asyncio.wait_for(task, timeout=1.0)
         self.sessions.get.assert_not_called()
         self.assertIn("thay thế", result.lower())
+
+    async def test_click_on_old_off_button_does_not_undo_join(self) -> None:
+        interaction = self._make_panel_interaction()
+        interaction.data = {"custom_id": "chat"}
+        interaction.message.components = [
+            Mock(children=[
+                Mock(custom_id="title", style=discord.ButtonStyle.success),
+                Mock(custom_id="chat", style=discord.ButtonStyle.secondary),
+            ]),
+        ]
+        self.sessions.get.return_value = Mock(active=True, voice_channel_id=7)
+        self.sessions.stop = AsyncMock()
+        self.players.get.return_value = None
+        result = await self.cog.ui_toggle_chat_reading(interaction, 1, 7)
+        self.sessions.stop.assert_not_awaited()
+        self.assertIn("đang bật", result)
 
     async def test_chat_toggle_on_reconnects_bound_room_and_starts_session(
         self,
@@ -1341,6 +1768,57 @@ class StopVsLeaveTests(unittest.IsolatedAsyncioTestCase):
             7,
         )
         self.playlists.save_playback.assert_awaited()
+        self.ctx.send.assert_not_awaited()
+
+    async def test_slash_panels_acknowledge_before_connect_and_link_public_message(
+        self,
+    ) -> None:
+        self.ctx.interaction = MagicMock(spec=discord.Interaction)
+        self.ctx.channel.id = 8
+        self.players.get.return_value = None
+        self.players.get_or_create = AsyncMock(return_value=Mock())
+        panel = MagicMock(jump_url="https://discord.com/channels/1/8/123")
+        self.ctx.channel.send.return_value = panel
+
+        async def connect(ctx, settings):
+            ctx.defer.assert_awaited_once_with(ephemeral=True)
+            return ctx.voice_client
+
+        with patch("src.cogs.music.get_or_connect_voice_client", new=connect):
+            for command in (self.cog.music, self.cog.record):
+                with self.subTest(command=command.name):
+                    self.ctx.reset_mock()
+                    await command.callback(self.cog, self.ctx)
+                    self.ctx.channel.send.assert_awaited_once()
+                    self.ctx.send.assert_awaited_once()
+                    self.assertIn(panel.jump_url, self.ctx.send.await_args.args[0])
+                    self.assertTrue(self.ctx.send.await_args.kwargs["ephemeral"])
+
+    async def test_slash_soundboard_acknowledges_before_opening_shared_picker(
+        self,
+    ) -> None:
+        self.ctx.interaction = MagicMock(spec=discord.Interaction)
+        self.players.get_or_create = AsyncMock(return_value=Mock())
+        self.cog.music_ui.post_panel = AsyncMock()
+
+        async def connect(ctx, settings):
+            ctx.defer.assert_awaited_once_with()
+            return ctx.voice_client
+
+        with patch("src.cogs.music.get_or_connect_voice_client", new=connect):
+            await self.cog.soundboard.callback(self.cog, self.ctx)
+
+        self.ctx.send.assert_awaited_once()
+        self.assertEqual(self.ctx.send.await_args.kwargs["embed"].title, "Bảng âm thanh")
+
+    async def test_slash_music_denial_does_not_send_success_link(self) -> None:
+        self.ctx.interaction = MagicMock(spec=discord.Interaction)
+        self.ctx.author.voice.channel = None
+        await self.cog.music.callback(self.cog, self.ctx)
+        self.ctx.defer.assert_awaited_once_with(ephemeral=True)
+        self.ctx.send.assert_awaited_once()
+        self.assertIn("kênh thoại", self.ctx.send.await_args.args[0])
+        self.ctx.channel.send.assert_not_awaited()
 
     def test_music_soundboard_and_playlist_are_hybrid_commands(self) -> None:
         for command in (self.cog.music, self.cog.soundboard, self.cog.playlist):
@@ -1853,6 +2331,291 @@ class StopVsLeaveTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertIn("thay thế", result)
         self.soundboard.remove_sound.assert_not_awaited()
+
+
+class RecordingCommandTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.bot = Mock()
+        self.bot.loop = asyncio.get_running_loop()
+        self.channel = Mock(spec=discord.TextChannel)
+        self.channel.id = 8
+        self.channel.send = AsyncMock()
+        self.guild = Mock(id=1)
+        self.voice = Mock(id=7)
+        self.voice.name = "Phòng nhạc"
+        self.client = self.guild.voice_client = Mock(channel=self.voice)
+        self.client.is_connected.return_value = True
+        self.client.is_playing.return_value = False
+        self.client.is_paused.return_value = False
+        self.client.disconnect = AsyncMock()
+        self.bot.get_guild.return_value = self.guild
+        self.bot.get_channel.return_value = self.channel
+        self.interaction = Mock(guild=self.guild, channel=self.channel, extras={})
+        self.interaction.user.id = 15
+        self.interaction.user.voice.channel = self.voice
+        self.players = PlayerManager(
+            self.bot, Mock(), volume=0.7, idle_timeout=10, tts_enabled=False,
+        )
+        self.addAsyncCleanup(self.players.close_all)
+        self.cog = MusicCog(
+            self.bot, Mock(tts_enabled=False), Mock(), self.players, Mock(), Mock(), Mock(),
+        )
+        self.cog.recordings = RecordingService(
+            Mock(recording_data_dir=tmp.name), encoder_factory=MemoryEncoder,
+        )
+        self.addAsyncCleanup(self.cog.close)
+
+    async def test_repeat_record_links_existing_panel_without_redirecting_zip(self) -> None:
+        ctx = MagicMock(
+            guild=self.guild, author=self.interaction.user,
+            channel=self.channel, interaction=None,
+        )
+        ctx.send = AsyncMock()
+        ctx.defer = AsyncMock()
+        panel = self.channel.send.return_value
+        panel.jump_url = "https://discord.com/channels/1/8/123"
+        await self.cog.record.callback(self.cog, ctx)
+        ctx.send.assert_not_awaited()
+        await self.cog.ui_start_recording(self.interaction, 1, 7)
+        other = Mock(id=9, send=AsyncMock())
+        ctx.channel = other
+        await self.cog.record.callback(self.cog, ctx)
+        await self.cog.ui_stop_recording(self.interaction, 1, 7)
+
+        self.assertIn("file", self.channel.send.await_args.kwargs)
+        other.send.assert_not_awaited()
+        self.assertIn(panel.jump_url, ctx.send.await_args.args[0])
+
+    async def test_replaced_recording_panel_does_not_receive_an_earlier_take(self) -> None:
+        await self.cog.ui_start_recording(self.interaction, 1, 7)
+        other = Mock(id=9, send=AsyncMock())
+        await self.cog.recording_ui.post_panel(
+            other, 1, 7, voice_channel_name=self.voice.name,
+        )
+        await self.cog.ui_stop_recording(self.interaction, 1, 7)
+        self.assertEqual(other.send.await_count, 1)
+        self.assertIn("file", self.channel.send.await_args.kwargs)
+
+    async def test_recording_without_saved_channel_never_uses_a_new_panel(self) -> None:
+        self.cog.recordings.start(
+            guild_id=1, voice_channel_id=7, text_channel_id=None,
+            starter_id=15, voice_channel_name=self.voice.name,
+        )
+        finished = await asyncio.to_thread(self.cog.recordings.stop, 1)
+        await self.cog.recording_ui.post_panel(
+            self.channel, 1, 7, voice_channel_name=self.voice.name,
+        )
+        delivered = await self.cog._send_take_result(
+            self.guild, 1, finished, SyncResult(False, False, None),
+        )
+        self.assertFalse(delivered)
+        self.channel.send.assert_awaited_once()
+
+    async def test_missing_recording_channel_reports_where_the_zip_went(self) -> None:
+        await self.cog.ui_start_recording(self.interaction, 1, 7)
+        self.bot.get_channel.return_value = None
+        self.bot.fetch_channel = AsyncMock(
+            side_effect=discord.NotFound(Mock(status=404, reason="Not Found"), "Deleted"),
+        )
+        result = await self.cog.ui_stop_recording(self.interaction, 1, 7)
+        self.assertIn("Đã lưu", result)
+        self.assertIn("kênh ban đầu", result)
+        self.channel.send.assert_not_awaited()
+
+    async def test_disconnected_panel_does_not_prevent_saving(self) -> None:
+        panel = await self.cog.recording_ui.post_panel(
+            self.channel, 1, 7, voice_channel_name=self.voice.name,
+        )
+        panel.edit.side_effect = OSError("Connection reset")
+        await self.cog.ui_start_recording(self.interaction, 1, 7)
+        with self.assertLogs("src.recording_ui", level="WARNING"):
+            result = await self.cog.ui_stop_recording(self.interaction, 1, 7)
+        self.assertEqual(result, "")
+        self.assertIn("file", self.channel.send.await_args.kwargs)
+
+    async def test_missing_encoder_does_not_report_a_manifest_only_zip_as_saved(self) -> None:
+        self.cog.recordings._factory = Mock(side_effect=OSError("Missing encoder"))
+        await self.cog.ui_start_recording(self.interaction, 1, 7)
+        with self.assertLogs("src", level="ERROR"):
+            result = await self.cog.ui_stop_recording(self.interaction, 1, 7)
+        self.assertIn("Không tạo được", result)
+        self.channel.send.assert_not_awaited()
+
+    async def test_partial_export_identifies_missing_audio_in_the_channel(self) -> None:
+        def encoder(path: Path, bitrate: str) -> MemoryEncoder:
+            if path.name.startswith("music."):
+                raise OSError("Missing encoder")
+            return MemoryEncoder(path, bitrate)
+
+        self.cog.recordings._factory = encoder
+        await self.cog.ui_start_recording(self.interaction, 1, 7)
+        with self.assertLogs("src.recording", level="ERROR"):
+            await self.cog.ui_stop_recording(self.interaction, 1, 7)
+        message = self.channel.send.await_args.args[0]
+        self.assertIn("Thiếu 1", message)
+        self.assertNotIn("Track: nhạc", message)
+        self.assertIn("file", self.channel.send.await_args.kwargs)
+
+    async def test_voice_channel_deletion_finishes_recording_without_music_panel(self) -> None:
+        self.cog.sessions.get.return_value = None
+        self.cog.sessions.stop = AsyncMock()
+        self.cog.playlists.clear_playback = AsyncMock()
+        await self.cog.ui_start_recording(self.interaction, 1, 7)
+        self.guild.voice_client = None
+        self.guild.get_channel.return_value = None
+        channel = Mock(spec=discord.VoiceChannel, id=7, guild=self.guild)
+        await self.cog.on_guild_channel_delete(channel)
+        self.assertIsNone(self.cog.recordings.active(1))
+        self.assertIsNone(self.players.get(1))
+        await self.cog.close()
+        self.assertIn("file", self.channel.send.await_args.kwargs)
+
+    async def test_recording_buttons_recheck_room_after_waiting_for_lock(self) -> None:
+        for action in ("start", "stop"):
+            with self.subTest(action=action):
+                self.interaction.user.voice.channel = self.voice
+                if action == "stop":
+                    await self.cog.ui_start_recording(self.interaction, 1, 7)
+                previous = self.cog.recordings.active(1)
+                callback = getattr(self.cog, f"ui_{action}_recording")
+                async with self.cog._operation_lock(1):
+                    pending = asyncio.create_task(callback(self.interaction, 1, 7))
+                    await asyncio.sleep(0)
+                    self.interaction.user.voice.channel = None
+                self.assertIn("kênh thoại", await pending)
+                self.assertIs(self.cog.recordings.active(1), previous)
+
+    async def test_deleting_panel_while_start_waits_cancels_the_request(self) -> None:
+        self.channel.send.return_value.id = 234
+        await self.cog.recording_ui.post_panel(
+            self.channel, 1, 7, voice_channel_name=self.voice.name,
+        )
+        view = self.cog.recording_ui.get(1).view
+        self.interaction.response.defer = AsyncMock()
+        self.interaction.followup.send = AsyncMock()
+        async with self.cog._operation_lock(1):
+            task = asyncio.create_task(view.start_recording.callback(self.interaction))
+            await asyncio.sleep(0)
+            self.interaction.response.defer.assert_awaited_once()
+            await self.cog.on_raw_message_delete(Mock(guild_id=1, message_id=234))
+        await task
+        self.assertIsNone(self.cog.recordings.active(1))
+        self.client.listen.assert_not_called()
+        self.assertIn("xóa", self.interaction.followup.send.await_args.args[0])
+
+    async def test_record_before_music_captures_later_bot_audio(self) -> None:
+        result = await self.cog.ui_start_recording(self.interaction, 1, 7)
+        self.assertEqual(result, "")
+        take = self.cog.recordings.active(1)
+        player = await self.players.get_or_create(self.guild)
+        self.assertIsNotNone(player.frame_tap)
+        player.frame_tap.on_bot_frame(
+            music=b"\x01\x00" * 1920, overlay=b"\x02\x00" * 1920,
+            overlay_kind="soundboard",
+        )
+
+        self.assertEqual(await self.cog.ui_stop_recording(self.interaction, 1, 7), "")
+        self.assertTrue(take.tracks["music"].received_audio)
+        self.assertTrue(take.tracks["soundboard"].received_audio)
+        self.assertIsNone(player.frame_tap)
+        self.client.stop_listening.assert_called_once_with()
+
+    async def test_recording_keeps_idle_player_until_take_stops(self) -> None:
+        self.players.idle_timeout = 0.03
+        player = await self.players.get_or_create(self.guild)
+        self.assertEqual(await self.cog.ui_start_recording(self.interaction, 1, 7), "")
+        await asyncio.sleep(0.12)
+        self.assertIs(self.players.get(1), player)
+        self.client.disconnect.assert_not_awaited()
+
+        await self.cog.ui_stop_recording(self.interaction, 1, 7)
+        await asyncio.wait_for(player._task, timeout=1.0)
+        self.client.disconnect.assert_awaited_once()
+        self.assertIsNone(self.players.get(1))
+
+    async def test_recording_failure_releases_idle_player(self) -> None:
+        self.players.idle_timeout = 0.03
+        player = await self.players.get_or_create(self.guild)
+        self.client.listen = None
+        result = await self.cog.ui_start_recording(self.interaction, 1, 7)
+        self.assertIn("Không nhận được", result)
+        self.assertIsNone(self.cog.recordings.active(1))
+        self.assertIsNone(player.frame_tap)
+        await asyncio.wait_for(player._task, timeout=1.0)
+        self.client.disconnect.assert_awaited_once()
+
+    async def test_recording_storage_error_leaves_microphone_off_and_reports_failure(self) -> None:
+        self.cog.recordings.root = self.cog.recordings.root / "blocked"
+        self.cog.recordings.root.touch()
+        with self.assertLogs("src.cogs.music", level="ERROR"):
+            result = await self.cog.ui_start_recording(self.interaction, 1, 7)
+        self.assertIn("Không thể bắt đầu ghi âm", result)
+        self.assertIsNone(self.cog.recordings.active(1))
+        self.client.listen.assert_not_called()
+
+    async def test_slow_export_releases_controls_and_survives_a_cancelled_button(self) -> None:
+        await self.cog.recording_ui.post_panel(
+            self.channel, 1, 7, voice_channel_name=self.voice.name,
+        )
+        await self.cog.ui_start_recording(self.interaction, 1, 7)
+        saving = asyncio.Event()
+        release = threading.Event()
+
+        def slow_zip(*args) -> None:
+            self.bot.loop.call_soon_threadsafe(saving.set)
+            if not release.wait(timeout=3):
+                raise TimeoutError
+            _write_take_zip(*args)
+
+        with patch("src.recording._write_take_zip", side_effect=slow_zip):
+            button = asyncio.create_task(self.cog.ui_stop_recording(self.interaction, 1, 7))
+            try:
+                await asyncio.wait_for(saving.wait(), timeout=1)
+                self.client.stop_listening.assert_called_once_with()
+                self.assertIsNone(self.players.get(1).frame_tap)
+                self.assertFalse(self.cog._operation_lock(1).locked())
+                panel = self.cog.recording_ui.get(1)
+                self.assertTrue(panel.view.start_recording.disabled)
+                self.assertTrue(panel.view.stop_recording.disabled)
+                self.assertIn("Đang lưu", panel.message.edit.await_args.kwargs["embed"].description)
+                self.assertIn("đang lưu", await self.cog.ui_start_recording(self.interaction, 1, 7))
+                button.cancel()
+            finally:
+                release.set()
+                await asyncio.gather(button, return_exceptions=True)
+                await self.cog.close()
+        self.assertIn("file", self.channel.send.await_args.kwargs)
+
+    async def test_attachment_rejection_falls_back_to_the_saved_take_link(self) -> None:
+        url = "https://example.test/saved-take.zip"
+        self.cog.recordings.sync = Mock(return_value=SyncResult(True, False, url))
+        self.channel.send.side_effect = [
+            discord.HTTPException(Mock(status=413, reason="Too large"), "Too large"),
+            Mock(),
+        ]
+        await self.cog.ui_start_recording(self.interaction, 1, 7)
+        await self.cog.ui_stop_recording(self.interaction, 1, 7)
+
+        self.assertEqual(self.channel.send.await_count, 2)
+        upload, fallback = self.channel.send.await_args_list
+        self.assertTrue(upload.kwargs["file"].fp.closed)
+        self.assertNotIn("file", fallback.kwargs)
+        self.assertIn(url, fallback.args[0])
+        self.assertEqual(fallback.kwargs["allowed_mentions"].to_dict(), {"parse": []})
+
+    async def test_stop_reports_when_finalizing_the_zip_fails(self) -> None:
+        await self.cog.ui_start_recording(self.interaction, 1, 7)
+        with (
+            patch("src.recording._write_take_zip", side_effect=OSError("full")),
+            self.assertLogs("src.cogs.music", level="ERROR"),
+        ):
+            result = await self.cog.ui_stop_recording(self.interaction, 1, 7)
+        self.assertIn("Không", result)
+        self.assertIn("bản ghi", result)
+        self.assertIsNone(self.cog.recordings.active(1))
+        self.assertIsNone(self.players.get(1).frame_tap)
 
 
 if __name__ == "__main__":

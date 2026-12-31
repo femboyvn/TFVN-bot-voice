@@ -175,7 +175,7 @@ def _build_overview(prefix: str) -> discord.Embed:
         "Bot nhạc và đọc chat trong kênh thoại.\n\n"
         "**Bắt đầu nhanh**\n"
         f"1. Vào một kênh thoại.\n"
-        f"2. Gõ {music} để bot vào phòng và gửi **bảng điều khiển nhạc**.\n"
+        f"2. Dùng {music} hoặc `/music` để mở **bảng điều khiển nhạc**.\n"
         "3. Bấm **Tìm bài** để tìm bài, dán URL YouTube/Spotify, hoặc playlist.\n\n"
         "Chỉ thành viên trong **đúng kênh thoại** của bot mới dùng được nút "
         "và lệnh điều khiển — kể cả quản trị viên cũng phải vào cùng phòng.\n\n"
@@ -216,8 +216,9 @@ def _build_panel(prefix: str) -> discord.Embed:
     embed.add_field(
         name="Danh sách phát",
         value=(
-            "**My Playlist** — thư viện riêng của bạn, hoặc bấm **Máy chủ** để "
-            "xem danh sách chung. Tạo/xóa danh sách chung cần quyền Quản lý máy chủ. "
+            "**Danh sách phát** mở thư viện riêng của bạn. Bấm **Máy chủ** để "
+            "xem danh sách chung. Tạo, đổi tên, xóa danh sách chung hoặc lưu hàng đợi "
+            "vào thư viện chung cần quyền Quản lý máy chủ. "
             "**Phát** thêm vào cuối hàng đợi. Danh sách vẫn còn sau khi bot khởi động lại."
         ),
         inline=False,
@@ -402,8 +403,14 @@ _PAGE_BUILDERS = {
 }
 
 _COMMAND_DETAILS: dict[str, str] = {
+    "record": (
+        "Dùng `/record` để mở bảng ghi âm. Bot chỉ bắt đầu ghi khi một người "
+        "trong kênh thoại bấm **Bắt đầu**. Hãy báo cho mọi người trước khi ghi.\n"
+        "Bấm **Dừng** để lưu. Bot gửi `take.zip` vào kênh văn bản nơi bạn "
+        "bắt đầu ghi. Mở lại bảng ở kênh khác không đổi nơi nhận bản ghi."
+    ),
     "playlist": (
-        "Không có tham số: mở nút vào thư viện riêng.\n"
+        "Dùng `/playlist` để mở ngay thư viện riêng.\n"
         '`playlist create "Nhạc tối"` — tạo danh sách.\n'
         '`playlist add "Nhạc tối" <URL hoặc từ khóa>` — thêm bài; '
         "từ khóa lấy kết quả đầu tiên, nút **Thêm bài** cho chọn 5 kết quả.\n"
@@ -415,25 +422,26 @@ _COMMAND_DETAILS: dict[str, str] = {
         '`playlist move "Nhạc tối" 3 1` — chuyển bài 3 lên vị trí 1.\n'
         '`playlist delete "Nhạc tối"` — xóa danh sách.\n'
         '`playlist server list` — danh sách chung của máy chủ; '
-        "tạo/xóa chung cần quyền Quản lý máy chủ.\n"
-        "Thêm tiền tố bot trước các ví dụ. Chỉ chủ danh sách truy cập được; "
-        "phát và lưu hàng đợi yêu cầu ở cùng phòng thoại với bot. "
-        "Mỗi lần nhập URL playlist ngoài xét tối đa 25 bài."
+        "tạo, đổi tên, xóa hoặc lưu hàng đợi cần quyền Quản lý máy chủ.\n"
+        "Thêm tiền tố bot trước các ví dụ. Vào cùng phòng với bot để phát hoặc "
+        "lưu hàng đợi. Mỗi lần nhập URL playlist ngoài xét tối đa 25 bài."
     ),
     "music": (
-        "Chỉ có một bảng hoạt động trên mỗi máy chủ. Mở bảng mới sẽ tắt bảng cũ. "
+        "Dùng `/music` để nhận liên kết riêng đến bảng chung. Mở bảng mới sẽ tắt bảng cũ. "
         "Sau khi bot khởi động lại, bảng và hàng đợi được khôi phục nếu còn người "
         "trong phòng thoại."
     ),
     "soundboard": (
-        "Thư viện clip theo từng máy chủ, lưu trên đĩa (tối đa 12 giây, 40 clip). "
-        "Phát đè lên nhạc đang chạy, không dừng hàng đợi. "
+        "Dùng `/soundboard` để mở thư viện âm thanh của máy chủ. "
+        "Chọn âm thanh để phát cùng nhạc. Bấm **Xóa** để chọn riêng âm thanh "
+        "muốn xóa trên trang hiện tại mà không cần phát thử. "
         "Dán URL MyInstants, YouTube, tệp âm thanh, hoặc từ khóa MyInstants. "
         "Không dùng được playlist."
     ),
     "join": (
         "Gõ tin trong **chat của kênh thoại** để bot đọc. "
-        "Bot ở lại phòng ngay cả khi hàng đợi nhạc trống."
+        "Bot ở lại phòng ngay cả khi hàng đợi nhạc trống. "
+        "Khi TTS bị tắt, dùng `/music` để nghe nhạc."
     ),
     "leave": "Đây là cách tắt hết nhạc, TTS, và kết nối thoại.",
     "forceleave": (

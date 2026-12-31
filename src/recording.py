@@ -124,8 +124,11 @@ class _FFmpegEncoder:
             code = self._process.wait(timeout=60)
         except subprocess.TimeoutExpired:
             self._process.kill()
+            self._process.wait()
             log.warning("Stopped an MP3 encoder that did not exit")
             return
+        finally:
+            self._drain_thread.join(timeout=1)
         if code != 0:
             detail = self._stderr_text()
             log.warning(
@@ -147,6 +150,8 @@ class _FFmpegEncoder:
                 kept = (kept + piece)[-4096:]
         except (OSError, ValueError):
             return
+        finally:
+            stderr.close()
         self._stderr_buf = kept.decode("utf-8", "replace").strip()[-500:]
 
     def _stderr_text(self) -> str:
@@ -204,6 +209,8 @@ def join_mp3_parts(parts: Sequence[Path], dest: Path) -> None:
         os.replace(parts[0], dest)
         return
     list_path = dest.with_name(dest.stem + ".concat.txt")
+    staging = dest.with_suffix(".joining.partial")
+    bitrate = MUSIC_BITRATE if dest.stem == "music" else SPEECH_BITRATE
     lines = []
     for part in parts:
         escaped = part.resolve().as_posix().replace("'", r"'\''")
@@ -223,20 +230,30 @@ def join_mp3_parts(parts: Sequence[Path], dest: Path) -> None:
                 "0",
                 "-i",
                 str(list_path),
-                "-c",
-                "copy",
-                str(dest),
+                # Stream copy retains encoder delay and end padding at
+                # *every* join. Unequal chunk counts then desync the stems.
+                "-af",
+                "asetpts=N/SR/TB",
+                "-c:a",
+                "libmp3lame",
+                "-b:a",
+                bitrate,
+                "-f",
+                "mp3",
+                str(staging),
             ],
             check=False,
-            timeout=120,
+            timeout=600,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
         )
+        if completed.returncode != 0:
+            detail = completed.stderr.decode("utf-8", "replace")[-500:]
+            raise RuntimeError(f"ffmpeg concat failed: {detail}")
+        os.replace(staging, dest)
     finally:
         list_path.unlink(missing_ok=True)
-    if completed.returncode != 0:
-        detail = completed.stderr.decode("utf-8", "replace")[-500:]
-        raise RuntimeError(f"ffmpeg concat failed: {detail}")
+        staging.unlink(missing_ok=True)
     for part in parts:
         part.unlink(missing_ok=True)
 
@@ -483,6 +500,7 @@ class FinishedTake:
     text_channel_id: int | None = None
     recovered: bool = False
     closed_chunks: int = 0
+    missing_tracks: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -599,7 +617,7 @@ class Take:
         self._write_lock = threading.Lock()
         self._state_lock = threading.Lock()
         self._stop = threading.Event()
-        self._finalized = False
+        self._end_index: int | None = None
         self._dropped = 0
         self._drop_logged = False
         self._thread = threading.Thread(
@@ -638,7 +656,7 @@ class Take:
         *,
         index: int | None = None,
     ) -> None:
-        if kind not in self.tracks or self._finalized:
+        if kind not in self.tracks or self._stop.is_set():
             return
         self._put(("bot", kind, self._index(index), pcm))
 
@@ -650,24 +668,32 @@ class Take:
         *,
         index: int | None = None,
     ) -> None:
-        if self._finalized:
+        if self._stop.is_set():
             return
         self._put(("speaker", user_id, name, self._index(index), pcm))
 
-    def finalize(self) -> FinishedTake:
-        """Stop the writer, pad every stem to the same length, and zip them."""
-        self._finalized = True
+    def stop_capture(self) -> None:
+        """Freeze the take clock and let the writer drain without blocking Discord."""
+        if self._end_index is not None:
+            return
+        self._end_index = self.frame_index()
         self._stop.set()
         try:
-            self._queue.put(None, timeout=5)
+            self._queue.put_nowait(None)
         except queue.Full:
-            log.warning("Recording queue stayed full while stopping guild %s", self.guild_id)
+            # A busy writer already wakes up and exits when the queue empties.
+            pass
+
+    def finalize(self) -> FinishedTake:
+        """Stop the writer, pad every stem to the same length, and zip them."""
+        self.stop_capture()
         self._thread.join(timeout=15)
-        acquired = self._write_lock.acquire(timeout=5)
-        try:
+        if self._thread.is_alive():
+            raise RecordingError("Chưa ghi xong âm thanh. Các đoạn đã lưu vẫn còn trên máy.")
+        with self._write_lock:
             writers = (*self.tracks.values(), *self.speakers.values())
             end_index = max(
-                self.frame_index(),
+                self._end_index or 0,
                 1,
                 *(writer.next_index for writer in writers),
             )
@@ -677,14 +703,16 @@ class Take:
                     writer.close()
                 except Exception:
                     log.exception("Could not close a recording stem in %s", self.directory)
-            entries = self._entries()
+            expected = self._entries()
+            entries = tuple(
+                entry for entry in expected if (self.directory / entry.filename).is_file()
+            )
+            if not entries:
+                raise RecordingError("Không tạo được tệp âm thanh nào cho bản ghi.")
             duration = end_index * FRAME_SECONDS
             self._write_manifest(entries, duration_seconds=duration)
             zip_path = self.directory / "take.zip"
-            self._write_zip(zip_path, entries)
-        finally:
-            if acquired:
-                self._write_lock.release()
+            _write_take_zip(zip_path, entries)
         return FinishedTake(
             guild_id=self.guild_id,
             session_id=self.session_id,
@@ -693,16 +721,12 @@ class Take:
             tracks=entries,
             voice_channel_name=self.voice_channel_name,
             text_channel_id=self.text_channel_id,
+            missing_tracks=len(expected) - len(entries),
         )
 
     def discard(self) -> None:
         """Drop an unfinished take, including its directory."""
-        self._finalized = True
-        self._stop.set()
-        try:
-            self._queue.put(None, timeout=2)
-        except queue.Full:
-            pass
+        self.stop_capture()
         self._thread.join(timeout=5)
         with self._write_lock:
             for writer in (*self.tracks.values(), *self.speakers.values()):
@@ -911,14 +935,18 @@ class Take:
             ),
         )
 
-    def _write_zip(self, zip_path: Path, entries: Sequence[TrackEntry]) -> None:
-        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-            manifest = self.directory / "manifest.json"
-            archive.write(manifest, "manifest.json")
+
+def _write_take_zip(zip_path: Path, entries: Sequence[TrackEntry]) -> None:
+    """Publish only closed archives. Recovery treats take.zip as a finished take."""
+    temporary = zip_path.with_suffix(".zip.partial")
+    try:
+        with zipfile.ZipFile(temporary, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            archive.write(zip_path.parent / "manifest.json", "manifest.json")
             for entry in entries:
-                path = self.directory / entry.filename
-                if path.is_file():
-                    archive.write(path, entry.filename)
+                archive.write(zip_path.parent / entry.filename, entry.filename)
+        os.replace(temporary, zip_path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def _atomic_json(path: Path, payload: object) -> None:
@@ -1146,7 +1174,10 @@ def assemble_crashed_session(
     session = _read_json(directory / "session.json") or {}
     checkpoint = _read_json(directory / "checkpoint.json") or {}
     meta = {**session, **checkpoint}
+    # A failed ZIP write may have left complete MP3s and a newer manifest.
+    manifest = _read_json(directory / "manifest.json") or {}
     names = _checkpoint_names(checkpoint)
+    names.update(_checkpoint_names(manifest))
     stems = sorted(set(grouped) | set(finals), key=_stem_sort_key)
     entries: list[TrackEntry] = []
     max_frames = 0
@@ -1200,6 +1231,9 @@ def assemble_crashed_session(
     if isinstance(starter_id, bool) or not isinstance(starter_id, int):
         starter_id = None
     duration = max_frames * FRAME_SECONDS
+    saved_duration = manifest.get("duration_seconds")
+    if isinstance(saved_duration, (int, float)) and not isinstance(saved_duration, bool):
+        duration = max(duration, saved_duration)
     zip_path = directory / "take.zip"
     _atomic_json(
         directory / "manifest.json",
@@ -1217,12 +1251,7 @@ def assemble_crashed_session(
             entries=entries,
         ),
     )
-    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-        archive.write(directory / "manifest.json", "manifest.json")
-        for entry in entries:
-            path = directory / entry.filename
-            if path.is_file():
-                archive.write(path, entry.filename)
+    _write_take_zip(zip_path, entries)
     return FinishedTake(
         guild_id=guild_id,
         session_id=session_id,
@@ -1268,31 +1297,53 @@ def completion_message(
     too_large: bool,
     recovered: bool = False,
     closed_chunks: int = 0,
+    missing_tracks: int = 0,
 ) -> str:
     """Vietnamese channel message for a finished take."""
-    names = [track.display_name for track in tracks]
-    if recovered:
+    names = [
+        discord.utils.escape_markdown(" ".join(track.display_name.split()))
+        for track in tracks
+    ]
+    track_list = "Track: " + ", ".join(names) + "."
+    if recovered and closed_chunks:
         lines = [
             f"Đã khôi phục bản ghi dở ({format_duration(duration_seconds)}).",
             f"Đã giữ {closed_chunks} đoạn MP3 đã đóng.",
-            "Track: " + ", ".join(names) + ".",
+            track_list,
             "Đoạn cuối chưa đóng có thể bị mất vì bot dừng giữa chừng.",
+        ]
+    elif recovered:
+        lines = [
+            f"Đã khôi phục bản ghi từ các tệp MP3 ({format_duration(duration_seconds)}).",
+            track_list,
         ]
     else:
         lines = [
             f"Đã lưu bản ghi ({format_duration(duration_seconds)}).",
-            "Track: " + ", ".join(names) + ".",
+            track_list,
         ]
+    if missing_tracks:
+        lines.append(f"Thiếu {missing_tracks} tệp âm thanh do lỗi ghi. Các tệp còn lại đã được lưu.")
     if r2_synced:
         lines.append("Đã đồng bộ lên R2.")
     elif r2_error:
         lines.append("Đã lưu trên máy. Chưa đồng bộ lên R2.")
-    if not attached and too_large and presigned_url:
-        lines.append(presigned_url)
-    elif not attached and too_large and not r2_synced:
-        lines.append(
-            "File lớn hơn giới hạn Discord. Bản ghi nằm trên ổ ghi âm của bot."
+    if not attached:
+        if presigned_url:
+            lines.append(f"Liên kết tải có hiệu lực trong 24 giờ: <{presigned_url}>")
+        elif too_large and not r2_synced:
+            lines.append(
+                "File lớn hơn giới hạn Discord. Bản ghi nằm trên ổ ghi âm của bot."
+            )
+        else:
+            lines.append("Không thể đính kèm tệp. Hãy liên hệ quản trị viên để lấy bản ghi.")
+    # Preserve recovery details and the entire signed URL even in a large room.
+    if len("\n".join(lines)) > 2000:
+        lines[lines.index(track_list)] = (
+            f"Có {len(tracks)} tệp âm thanh. Xem danh sách trong `manifest.json`."
         )
+        if not attached and presigned_url and len("\n".join(lines)) > 2000:
+            lines[-1] = "Liên kết quá dài. Hãy liên hệ quản trị viên để lấy bản ghi."
     return "\n".join(lines)
 
 
@@ -1368,9 +1419,16 @@ class RecordingService:
             self._takes[guild_id] = take
         return take
 
-    def stop(self, guild_id: int) -> FinishedTake | None:
+    def detach(self, guild_id: int) -> Take | None:
+        """Stop capture now so slow encoding and upload can run independently."""
         with self._lock:
             take = self._takes.pop(guild_id, None)
+        if take is not None:
+            take.stop_capture()
+        return take
+
+    def stop(self, guild_id: int) -> FinishedTake | None:
+        take = self.detach(guild_id)
         if take is None:
             return None
         return take.finalize()
